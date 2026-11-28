@@ -291,3 +291,31 @@ def test_policy_change_linked_without_logon():
     links = [p for q, p in session.calls if q == lt.statement_pr_merge]
     assert [l["user"] for l in links] == ["eva"]
     assert links[0]["zeros"] == "0.0,0.0,0.0"
+
+
+# --- Account and group changes ---------------------------------------------------------
+
+def test_group_changes_are_all_kept_and_member_named():
+    add, rem, names = {}, {}, {}
+    t = datetime.datetime(2026, 1, 1, 10)
+    base = {"MemberSid": "S-1-5-21-1-2-3-1100", "MemberName": "CN=Silva\\, Ana,OU=Users,DC=exemplo,DC=pt"}
+    lt.record_group_change(4728, dict(base, TargetUserName="Backup Operators"), t, add, rem, names)
+    lt.record_group_change(4728, dict(base, TargetUserName="Domain Admins"), t, add, rem, names)
+    lt.record_group_change(4728, dict(base, TargetUserName="Domain Admins"), t, add, rem, names)  # same event twice
+    assert add["S-1-5-21-1-2-3-1100"].count("AddGroup") == 2
+    assert "Backup Operators" in add["S-1-5-21-1-2-3-1100"] and "Domain Admins" in add["S-1-5-21-1-2-3-1100"]
+    assert "S-1-5-21-1-2-3-1100" not in names   # a comma is not a valid account character -> not named
+    lt.record_group_change(4729, {"MemberSid": "S-1-5-21-1-2-3-1101", "MemberName": "CN=eva,OU=Users,DC=exemplo,DC=pt",
+                                  "TargetUserName": "Domain Admins"}, t, add, rem, names)
+    assert names["S-1-5-21-1-2-3-1101"] == "eva@"
+    assert rem["S-1-5-21-1-2-3-1101"].startswith("RemoveGroup: Domain Admins(")
+
+
+def test_accounts_without_logon_get_a_node():
+    sids = {"ana@": "S-1-5-21-1-2-3-1001"}
+    extra = lt.account_only_users(["ana@"], {"backdoor@": "2026-01-01 10:00:00", "-": "x"}, {"old@": "2026-01-02 10:00:00"},
+                                  {"S-1-5-21-1-2-3-1001": "AddGroup: Domain Admins(...) ",
+                                   "S-1-5-21-1-2-3-1200": "AddGroup: Domain Admins(...) "},
+                                  {}, sids, {"S-1-5-21-1-2-3-1200": "svc_new@"})
+    assert extra == ["backdoor@", "old@", "svc_new@"]
+    assert sids["svc_new@"] == "S-1-5-21-1-2-3-1200"

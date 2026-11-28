@@ -4503,14 +4503,14 @@ def write_graph(session, event_set, event_set_bydate, username_set, admins, addu
         if not ustatus:
             ustatus = "-"
 
-        user_rows.append({"user": username[:-1], "rank": ranks[username], "rights": rights, "sid": sid, "status": ustatus,
+        user_rows.append({"user": username[:-1], "rank": ranks.get(username, 0.0), "rights": rights, "sid": sid, "status": ustatus,
                           "counts": ",".join(map(str, timelines[i*6])), "counts4624": ",".join(map(str, timelines[i*6+1])),
                           "counts4625": ",".join(map(str, timelines[i*6+2])), "counts4768": ",".join(map(str, timelines[i*6+3])),
                           "counts4769": ",".join(map(str, timelines[i*6+4])), "counts4776": ",".join(map(str, timelines[i*6+5])),
                           "detect": ",".join(map(str, detects[i]))})
         # add user data to Elasticsearch
         if es_client is not None:
-            es_doc = es_doc_user.format(**{"datetime": es_timestamp, "user": username[:-1], "rights": rights, "sid": sid, "status": ustatus, "rank": ranks[username]})
+            es_doc = es_doc_user.format(**{"datetime": es_timestamp, "user": username[:-1], "rights": rights, "sid": sid, "status": ustatus, "rank": ranks.get(username, 0.0)})
             post_es("logontracer-user-index", es_client, es_doc)
     neo4j_write_batches(session, statement_user_batch, user_rows)
 
@@ -4734,6 +4734,71 @@ def node_host_status(engine, node, aliases):
     return "".join("{0}({1}) ".format(label, when) for label, when in labels.items())
 
 
+_MEMBER_CN = re.compile(r"\ACN=((?:\\.|[^,])+)", re.IGNORECASE)
+
+
+def _member_user(member_name):
+    """'CN=Ana Silva,OU=...' -> 'ana silva@' (account named in a group change), '-' if unknown."""
+    match = _MEMBER_CN.search(member_name or "")
+    if not match:
+        return "-"
+    return _graph_user(re.sub(r"\\(.)", r"\1", match.group(1)))
+
+
+def record_group_change(eventid, fields, etime, addgroups, removegroups, member_names):
+    """
+    Group membership change (4728/4732/4756 add, 4729/4733/4757 remove), keyed by the member SID.
+
+    Every change is kept: assigning the last one only meant that, e.g., "added to Backup Operators"
+    then "added to Domain Admins" showed only the second. The member's name (MemberName CN) is kept
+    so accounts that never logged on can still be shown in the graph.
+    """
+    usid = fields.get("MemberSid") or "-"
+    if usid == "-" or not SID_PATTERN.search(usid):
+        return
+    groupname = fields.get("TargetUserName") or "-"
+    if re.search(UCHECK, groupname):
+        groupname = "-"
+    if eventid in (4728, 4732, 4756):
+        target, text = addgroups, "AddGroup: "
+    else:
+        target, text = removegroups, "RemoveGroup: "
+    text += groupname + "(" + etime.strftime("%Y-%m-%d %H:%M:%S") + ") "
+    if text not in target.get(usid, ""):
+        target[usid] = target.get(usid, "") + text
+    member = _member_user(fields.get("MemberName"))
+    if member != "-":
+        member_names[usid] = member
+
+
+def account_only_users(username_set, addusers, delusers, addgroups, removegroups, sids, member_names):
+    """
+    Accounts that were created, deleted or changed group membership but have no logon event.
+    They had no Username node, so "deleted or added users" could not show them (account creation
+    and privileged group changes: T1136 / T1098). Returns the new users and fills sids for them.
+    """
+    known = set(username_set)
+    sid_owner = {sid: user for user, sid in sids.items()}
+    extra = []
+    for user in list(addusers) + list(delusers):
+        if user != "-" and user not in known:
+            known.add(user)
+            extra.append(user)
+    for sid in list(addgroups) + list(removegroups):
+        if sid in sid_owner:
+            continue
+        user = member_names.get(sid, "-")
+        if user == "-":
+            continue
+        if user not in known:
+            known.add(user)
+            extra.append(user)
+        if user not in sids:
+            sids[user] = sid
+            sid_owner[sid] = user
+    return extra
+
+
 def _first_event_time(path):
     """Timestamp string of the first record of an EVTX/XML file ("" if it cannot be read)."""
     try:
@@ -4834,6 +4899,10 @@ def parse_evtx(evtx_list, case):
         # domain names are upper-cased since this version; normalise older caches the same way
         domains = list(dict.fromkeys(d.upper() for d in domains))
         domain_set = [list(pair) for pair in dict.fromkeys((u, d.upper()) for u, d in domain_set)]
+        member_names = {}
+        if os.path.exists(os.path.join(cache_dir, "member_names.pkl")):
+            with open(os.path.join(cache_dir, "member_names.pkl"), "rb") as f:
+                member_names = pickle.load(f)
         cache_meta = {}
         if os.path.exists(os.path.join(cache_dir, "meta.pkl")):
             with open(os.path.join(cache_dir, "meta.pkl"), "rb") as f:
@@ -4866,6 +4935,7 @@ def parse_evtx(evtx_list, case):
         sids = {}
         hosts = {}
         host_names = {}
+        member_names = {}
         cache_meta = {}
         seen_records = {}
         detection_state = None
@@ -5099,32 +5169,8 @@ def parse_evtx(evtx_list, case):
                 #  EventID 4732: A member was added to a security-enabled local group
                 #  EventID 4756: A member was added to a security-enabled universal group
                 ###
-                elif eventid in [4728, 4732, 4756]:
-                    groupname = "-"
-                    usid = "-"
-                    for data in event_data:
-                        if data.get("Name") == "TargetUserName" and data.text is not None and not re.search(UCHECK, data.text):
-                            groupname = data.text
-                        elif data.get("Name") == "MemberSid" and data.text is not None and data.text != "-" and re.search(r"\AS-[0-9\-]*\Z", data.text):
-                            usid = data.text
-                    if usid != "-":
-                        addgroups[usid] = "AddGroup: " + groupname + "(" + etime.strftime("%Y-%m-%d %H:%M:%S") + ") "
-                ###
-                # Detect removed users from specific group
-                #  EventID 4729: A member was removed from a security-enabled global group
-                #  EventID 4733: A member was removed from a security-enabled local group
-                #  EventID 4757: A member was removed from a security-enabled universal group
-                ###
-                elif eventid in [4729, 4733, 4757]:
-                    groupname = "-"
-                    usid = "-"
-                    for data in event_data:
-                        if data.get("Name") == "TargetUserName" and data.text is not None and not re.search(UCHECK, data.text):
-                            groupname = data.text
-                        elif data.get("Name") == "MemberSid" and data.text is not None and data.text != "-" and re.search(r"\AS-[0-9\-]*\Z", data.text):
-                            usid = data.text
-                    if usid != "-":
-                        removegroups[usid] = "RemoveGroup: " + groupname + "(" + etime.strftime("%Y-%m-%d %H:%M:%S") + ") "
+                elif eventid in [4728, 4732, 4756, 4729, 4733, 4757]:
+                    record_group_change(eventid, fields, etime, addgroups, removegroups, member_names)
                 # DCSync (4662) and DCShadow (5137/5141/4742) are evaluated by
                 # engine.process() above (detection.py).
                 ###
@@ -5315,6 +5361,8 @@ def parse_evtx(evtx_list, case):
         pickle.dump(seen_records, f)
     with open(os.path.join(cache_dir, "host_names.pkl"), "wb") as f:
         pickle.dump(host_names, f)
+    with open(os.path.join(cache_dir, "member_names.pkl"), "wb") as f:
+        pickle.dump(member_names, f)
     with open(os.path.join(cache_dir, "meta.pkl"), "wb") as f:
         pickle.dump({"timezone": tzone}, f)
     with open(os.path.join(cache_dir, "detections.pkl"), "wb") as f:
@@ -5370,6 +5418,13 @@ def parse_evtx(evtx_list, case):
     if args.learn:
         logger.info("[+] Learning event logs using Hidden Markov Model.")
         learnhmm(ml_frame, username_set, datetime.datetime(*starttime.timetuple()[:3]))
+
+    # Accounts created/deleted or moved between groups without any logon still get a user node
+    # (empty timeline, rank 0) so they appear in the graph and in "deleted or added users".
+    extra_users = account_only_users(username_set, addusers, delusers, addgroups, removegroups, sids, member_names)
+    if extra_users:
+        logger.info("[+] {0} account(s) with account or group changes but no logon event added to the graph.".format(len(extra_users)))
+        username_set = username_set + extra_users
 
     # Calculate ChangeFinder
     logger.info("[+] Calculate ChangeFinder.")
@@ -5468,6 +5523,7 @@ def parse_es(case):
     sids = {}
     hosts = {}
     host_names = {}
+    member_names = {}
     engine = new_detection_engine()
     count = 0
     starttime = None
@@ -5630,11 +5686,7 @@ def parse_es(case):
             #  EventID 4726: A user account was deleted
             ###
             elif eventid in [4720, 4726]:
-                username = event.event_data.TargetUserName.split("@")[0]
-                if username[-1:] not in "$":
-                    username = username.lower() + "@"
-                else:
-                    username = "-"
+                username = _graph_user(fields.get("TargetUserName"))
                 if eventid == 4720:
                     addusers[username] = etime.strftime("%Y-%m-%d %H:%M:%S")
                 else:
@@ -5656,20 +5708,8 @@ def parse_es(case):
             #  EventID 4732: A member was added to a security-enabled local group
             #  EventID 4756: A member was added to a security-enabled universal group
             ###
-            elif eventid in [4728, 4732, 4756]:
-                groupname = event.event_data.TargetUserName
-                usid = event.event_data.MemberSid
-                addgroups[usid] = "AddGroup: " + groupname + "(" + etime.strftime("%Y-%m-%d %H:%M:%S") + ") "
-            ###
-            # Detect removed users from specific group
-            #  EventID 4729: A member was removed from a security-enabled global group
-            #  EventID 4733: A member was removed from a security-enabled local group
-            #  EventID 4757: A member was removed from a security-enabled universal group
-            ###
-            elif eventid in [4729, 4733, 4757]:
-                groupname = event.event_data.TargetUserName
-                usid = event.event_data.MemberSid
-                removegroups[usid] = "RemoveGroup: " + groupname + "(" + etime.strftime("%Y-%m-%d %H:%M:%S") + ") "
+            elif eventid in [4728, 4732, 4756, 4729, 4733, 4757]:
+                record_group_change(eventid, fields, etime, addgroups, removegroups, member_names)
             # DCSync / DCShadow: evaluated by engine.process() above (detection.py).
             ###
             # Parse logon logs
@@ -5780,6 +5820,13 @@ def parse_es(case):
     if args.learn:
         logger.info("[+] Learning event logs using Hidden Markov Model.")
         learnhmm(ml_frame, username_set, datetime.datetime(*starttime.timetuple()[:3]))
+
+    # Accounts created/deleted or moved between groups without any logon still get a user node
+    # (empty timeline, rank 0) so they appear in the graph and in "deleted or added users".
+    extra_users = account_only_users(username_set, addusers, delusers, addgroups, removegroups, sids, member_names)
+    if extra_users:
+        logger.info("[+] {0} account(s) with account or group changes but no logon event added to the graph.".format(len(extra_users)))
+        username_set = username_set + extra_users
 
     # Calculate ChangeFinder
     logger.info("[+] Calculate ChangeFinder.")

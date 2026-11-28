@@ -72,4 +72,20 @@ assert.deepStrictEqual(diff.map((e) => e.data.target), ["n2000"]);
 const diffNodes = sandbox.nodeConcat(d1, { edges: diff, nodes: d2.nodes });
 assert.deepStrictEqual(diffNodes.map((n) => n.data.id).sort(), ["n2000", "n7"]);
 
+// 6) OPTIONAL MATCH rows: a user without relationships is drawn alone
+g = { nodes: [], edges: [] };
+g = sandbox.buildGraph(g, [user(3000, "backdoor"), null, null], "noRoot");
+assert.strictEqual(g.nodes.length, 1);
+assert.strictEqual(g.edges.length, 0);
+
+// 7) host search looks at both properties (name in IP, addresses in hostname, or the reverse)
+const cond = sandbox.searchCondition("IPAddress", "192.0.2.5");
+assert.ok(cond.includes('ip.IP CONTAINS "192.0.2.5"') && cond.includes('ip.hostname CONTAINS "192.0.2.5"'));
+assert.strictEqual(sandbox.searchCondition("Hostname", "ws01"), sandbox.searchCondition("IPAddress", "ws01"));
+
+// 8) CSV cells: quoted, formula prefix neutralised
+assert.strictEqual(sandbox.csvCell("=cmd|' /C calc'!A0"), '"\'=cmd|\' /C calc\'!A0"');
+assert.strictEqual(sandbox.csvCell('a"b'), '"a""b"');
+assert.strictEqual(sandbox.csvCell(null), '""');
+
 console.log("buildGraph tests passed");

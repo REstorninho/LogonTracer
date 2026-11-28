@@ -98,6 +98,10 @@ function buildGraph(graph, path, root) {
   }
 
   for (idx in path) {
+    // OPTIONAL MATCH returns null for a user without relationships in the range
+    if (!path[idx]) {
+      continue;
+    }
     // Nodes and relationships have separate id sequences in Neo4j: "+100" / "+1000" offsets made
     // node N and relationship N-900 share an element id, and one of them disappeared from the view.
     var isNode = (path[idx].labels !== undefined);
@@ -585,7 +589,10 @@ This function execute neo4j query and show users who failed to logon in specific
 */
 function createFailQuery() {
   var dateStr = getDateRange();
-  var queryStr = 'MATCH (user)-[event:Event]-(ip) WHERE event.id = 4625 ' + dateStr + ' RETURN user, event, ip';
+  // 4625 plus Kerberos pre-auth failures (4771) and failed TGT / NTLM validation (4768/4776 with a
+  // non-zero status): password spraying over Kerberos or NTLM does not produce 4625 on the DC.
+  var queryStr = 'MATCH (user)-[event:Event]-(ip) WHERE (event.id = 4625 OR event.id = 4771 OR ' +
+    '(event.id IN [4768, 4776] AND NOT event.status IN ["0x0", "-"])) ' + dateStr + ' RETURN user, event, ip';
   //console.log(queryStr);
   executeQuery(queryStr, "noRoot");
 }
@@ -607,7 +614,12 @@ This function execute neo4j query and show users who had be created or deleted i
 */
 function adddelUsersQuery() {
   var dateStr = getDateRange();
-  var queryStr = 'MATCH (user)-[event:Event]-(ip) WHERE (user.status =~ "Created.*") OR (user.status =~ ".*Deleted.*") OR (user.status =~ ".*RemoveGroup.*") OR (user.status =~ ".*AddGroup.*") ' + dateStr + ' RETURN user, event, ip';
+  // The status conditions are grouped: "A OR B OR C OR D AND date" applied the time range to the
+  // last condition only. OPTIONAL MATCH keeps accounts that were created or added to a group but
+  // never logged on (T1136 / T1098), which have no Event relationship.
+  var queryStr = 'MATCH (user:Username) WHERE (user.status =~ ".*Created.*" OR user.status =~ ".*Deleted.*" OR ' +
+    'user.status =~ ".*RemoveGroup.*" OR user.status =~ ".*AddGroup.*") ' +
+    'OPTIONAL MATCH (user)-[event:Event]-(ip) WHERE ' + dateStr.slice(5) + ' RETURN user, event, ip';
   //console.log(queryStr);
   executeQuery(queryStr, "noRoot");
 }
@@ -618,7 +630,8 @@ This function execute neo4j query and show users who executed DCSync or DCShadow
 */
 function dcsQuery() {
   var dateStr = getDateRange();
-  var queryStr = 'MATCH (user)-[event:Event]-(ip) WHERE (user.status =~ ".*DCSync.*") OR (user.status =~ ".*DCShadow.*") ' + dateStr + ' RETURN user, event, ip';
+  var queryStr = 'MATCH (user:Username) WHERE (user.status =~ ".*DCSync.*" OR user.status =~ ".*DCShadow.*") ' +
+    'OPTIONAL MATCH (user)-[event:Event]-(ip) WHERE ' + dateStr.slice(5) + ' RETURN user, event, ip';
   //console.log(queryStr);
   executeQuery(queryStr, "noRoot");
 }
@@ -712,25 +725,15 @@ function createQuery() {
   var safeStr = escapeCypher(setStr);
   var dateStr = getDateRange();
 
-  if (selectVal == "Username") {
-    whereStr = 'user.user CONTAINS "' + safeStr + '" ';
-  } else if (selectVal == "IPAddress") {
-    whereStr = 'ip.hostname CONTAINS "' + safeStr + '" ';
-  } else {
-    whereStr = 'ip.IP CONTAINS "' + safeStr + '" ';
-  }
+  whereStr = searchCondition(selectVal, safeStr);
 
-  for (i = 1; i <= currentNumber; i++) {
-    if (document.getElementById("query-input" + i).value) {
-      ruleStr = document.getElementById("InputRule" + i).value;
-      var safeInputI = escapeCypher(document.getElementById("query-input" + i).value);
-      if (document.getElementById("InputSelect" + i).value == "Username") {
-        whereStr += ruleStr + ' user.user CONTAINS "' + safeInputI + '" ';
-      } else if (document.getElementById("InputSelect" + i).value == "IPAddress") {
-        whereStr += ruleStr + ' ip.IP CONTAINS "' + safeInputI + '" ';
-      } else {
-        whereStr += ruleStr + ' ip.hostname CONTAINS "' + safeInputI + '" ';
-      }
+  for (i = 1; i <= Math.min(currentNumber, 10); i++) {
+    var inputI = document.getElementById("query-input" + i);
+    if (inputI && inputI.value) {
+      // only OR / AND are accepted from the select
+      ruleStr = (document.getElementById("InputRule" + i).value == "AND") ? "AND" : "OR";
+      var safeInputI = escapeCypher(inputI.value);
+      whereStr += ruleStr + ' ' + searchCondition(document.getElementById("InputSelect" + i).value, safeInputI);
     }
   }
 
@@ -738,6 +741,20 @@ function createQuery() {
   queryStr = 'MATCH (user)-[event:Event]-(ip)  WHERE (' + whereStr + ') ' + eidStr + dateStr + ' RETURN user, event, ip';
   //console.log(queryStr);
   executeQuery(queryStr, setStr);
+}
+
+/*
+searchCondition
+Cypher condition for one search row. A host node merged from an IP keeps the workstation name in IP
+and its address(es) in hostname; an IP-only node has the address in both, and a reused IP lists its
+names in hostname. Searching both properties finds a host by name or by address in every case
+(the first row and the additional rows used opposite properties).
+*/
+function searchCondition(selectVal, safeStr) {
+  if (selectVal == "Username") {
+    return 'user.user CONTAINS "' + safeStr + '" ';
+  }
+  return '(ip.IP CONTAINS "' + safeStr + '" OR ip.hostname CONTAINS "' + safeStr + '") ';
 }
 
 /*
@@ -750,7 +767,9 @@ function searchPath() {
   var dateStr = getDateRange();
   dateStr = dateStr.slice(5);
 
-  queryStr = 'MATCH (from:Username { user:"' + safeStr + '" }), (to:Username { rights:"system"}), p = shortestPath((from)-[:Event*]-(to)) \
+  // from <> to: shortestPath() fails when the searched user is itself a system user
+  queryStr = 'MATCH (from:Username { user:"' + safeStr + '" }), (to:Username { rights:"system"}) WHERE from <> to \
+              MATCH p = shortestPath((from)-[:Event*]-(to)) \
               WITH p \
               MATCH (user:Username) WHERE user IN nodes(p) \
               MATCH (ip:IPAddress) WHERE ip IN nodes(p) \
@@ -1049,6 +1068,19 @@ function pagerankQuery(queryStr, dataType, currentPage) {
     });
 }
 
+/*
+csvCell
+One CSV field: quoted, and prefixed with ' when it starts with a formula character, since the
+values come from the imported logs and the file is usually opened in a spreadsheet.
+*/
+function csvCell(value) {
+  var v = (value === null || value === undefined) ? "" : String(value);
+  if (/^[=+\-@\t\r]/.test(v)) {
+    v = "'" + v;
+  }
+  return '"' + v.replace(/"/g, '""') + '"';
+}
+
 function exportCSV() {
   var queryStr = 'MATCH (user:Username)-[event:Event]-(ip:IPAddress) RETURN user, ip, event';
   var events = new Array();
@@ -1060,23 +1092,19 @@ function exportCSV() {
         eventData = record.get("event");
         userData = record.get("user");
         ipData = record.get("ip");
-        events.push([userData.properties.user, ipData.properties.IP,
-          eventData.properties.id, eventData.properties.logintype,
-          eventData.properties.status, eventData.properties.count,
-          eventData.properties.authname
+        // date (hour of the event, wall clock of the -z time zone) and the hunting fields were missing
+        var p = eventData.properties;
+        var date = (p.date !== undefined && p.date !== null) ?
+          new Date(Number(p.date) * 1000).toISOString().slice(0, 19).replace("T", " ") : "";
+        events.push([date, userData.properties.user, ipData.properties.IP, ipData.properties.hostname,
+          p.id, p.logintype, p.status, p.substatus, p.count, p.authname, p.servicename, p.subject
         ]);
       },
       onCompleted: function() {
         session.close();
-        var rowData = "username,host,id,logontype,status,count,authname\r\n";
+        var rowData = "date,username,host,host_addresses,id,logontype,status,substatus,count,authname,servicename,subject\r\n";
         for (i = 0; i < events.length; i++) {
-          rowData += events[i][0] + ",";
-          rowData += events[i][1] + ",";
-          rowData += events[i][2] + ",";
-          rowData += events[i][3] + ",";
-          rowData += events[i][4] + ",";
-          rowData += events[i][5] + ",";
-          rowData += events[i][6] + "\r\n";
+          rowData += events[i].map(csvCell).join(",") + "\r\n";
         }
         var downLoadLink = document.createElement("a");
         downLoadLink.download = "image.csv";
@@ -1593,15 +1621,16 @@ function searchTimeline() {
   var setStr = document.getElementById("query-input").value;
 
   if (selectVal == "Username") {
-    whereStr = 'user.user CONTAINS "' + setStr + '" ';
+    whereStr = 'user.user CONTAINS "' + escapeCypher(setStr) + '" ';
   } else {
     searchError();
+    return;
   }
 
-  for (i = 1; i <= currentNumber; i++) {
-    if (document.getElementById("query-input" + i).value) {
+  for (i = 1; i <= Math.min(currentNumber, 10); i++) {
+    if (document.getElementById("query-input" + i) && document.getElementById("query-input" + i).value) {
       if (document.getElementById("InputSelect" + i).value == "Username") {
-        whereStr += 'or user.user CONTAINS "' + document.getElementById("query-input" + i).value + '" ';
+        whereStr += 'or user.user CONTAINS "' + escapeCypher(document.getElementById("query-input" + i).value) + '" ';
       } else {
         searchError();
       }
@@ -1617,7 +1646,7 @@ function searchTimeline() {
 }
 
 function clickTimeline(setStr) {
-  whereStr = 'user.user CONTAINS "' + setStr + '" ';
+  whereStr = 'user.user CONTAINS "' + escapeCypher(setStr) + '" ';
 
   var queryStr = 'MATCH (date:Date) MATCH (user:Username) WHERE (' + whereStr + ') RETURN date, user';
   var gtype = document.getElementById("timelineTypes").checked;
