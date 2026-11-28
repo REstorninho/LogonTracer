@@ -3564,6 +3564,7 @@ def load_sigma(download_path):
     allowed_status_str = ["stable", "test"]  # "experimental" etc can be added
     sigma_rules = []
     eventids = []
+    skipped_dirs = 0
 
     if os.path.exists(download_path):
         logger.info("[+] Load sigma rules from {0}.".format(download_path))
@@ -3573,7 +3574,6 @@ def load_sigma(download_path):
         if os.path.isdir(custom_dir) and os.path.abspath(custom_dir) != os.path.abspath(download_path):
             sigma_rules_files += glob.glob(custom_dir + '/**/*.yml', recursive=True)
         
-        skipped_dirs = 0
         for rules_file in sigma_rules_files:
             # Ignore the SigmaHQ repository's non-rule folders (.github, tests, config). Matching only
             # folder names inside the rules tree: the previous substring test on the whole path dropped
@@ -3644,7 +3644,7 @@ def load_sigma(download_path):
         logger.error("[!] Not found {0}.".format(download_path))
 
     logger.info("[+] Loaded {0} sigma rules for security event log analysis.".format(len(sigma_rules)))
-    if os.path.exists(download_path) and skipped_dirs:
+    if skipped_dirs:
         logger.info("[+] {0} file(s) in .github/tests/config folders ignored.".format(skipped_dirs))
     
     return sigma_rules, set(eventids)
