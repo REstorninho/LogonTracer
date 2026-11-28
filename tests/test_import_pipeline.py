@@ -319,3 +319,9 @@ def test_accounts_without_logon_get_a_node():
                                   {}, sids, {"S-1-5-21-1-2-3-1200": "svc_new@"})
     assert extra == ["backdoor@", "old@", "svc_new@"]
     assert sids["svc_new@"] == "S-1-5-21-1-2-3-1200"
+
+
+def test_flagged_accounts_without_logon_get_a_node():
+    # e.g. 4738 sets DONT_REQUIRE_PREAUTH on a service account that never logged on
+    extra = lt.account_only_users(["ana@"], {}, {}, {}, {}, {}, {}, flagged_users={"svc_sql@": {}, "ana@": {}})
+    assert extra == ["svc_sql@"]
