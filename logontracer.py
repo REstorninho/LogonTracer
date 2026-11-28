@@ -12,6 +12,7 @@ import copy
 import asyncio
 import argparse
 import datetime
+import calendar
 import secrets
 import threading
 from functools import wraps
@@ -486,8 +487,19 @@ statement_del = """
 
 statement_pl = """
   MERGE (id:ID{ id: $id }) 
-  SET id.changetime = $changetime, id.category = $category, id.sub = $sub
+  SET id.changetime = $changetime, id.category = $category, id.sub = $sub, id.user = $user
   RETURN id
+  """
+
+statement_pr_merge = """
+  MERGE (user:Username{ user: $user })
+  ON CREATE SET user.rights = $rights, user.sid = $sid, user.rank = 0.0, user.status = "-",
+      user.counts = $zeros, user.counts4624 = $zeros, user.counts4625 = $zeros, user.counts4768 = $zeros,
+      user.counts4769 = $zeros, user.counts4776 = $zeros, user.detect = $zeros
+  WITH user
+  MATCH (id:ID{ id: $id })
+  CREATE (user)-[group:Policy]->(id)
+  SET group.date = $date
   """
 
 statement_pr = """
@@ -4379,7 +4391,8 @@ statement_r_batch = """
   CREATE (ip)-[event:Event]->(user)
   SET event.id = row.id, event.logintype = row.logintype, event.status = row.status,
       event.count = row.count, event.authname = row.authname, event.servicename = row.servicename,
-      event.ticketencryptiontype = row.ticketencryptiontype, event.date = row.date
+      event.ticketencryptiontype = row.ticketencryptiontype, event.date = row.date,
+      event.substatus = row.substatus, event.subject = row.subject
   """
 
 statement_dr_batch = """
@@ -4435,19 +4448,35 @@ def neo4j_write_batches(session, query, rows, batch=NEO4J_WRITE_BATCH):
 
 def write_graph(session, event_set, event_set_bydate, username_set, admins, addusers, delusers, addgroups,
                 removegroups, sids, hosts, domains, domain_set_uniq, timelines, detects, ranks, engine,
-                starttime, endtime, deletelog, policylist, es_client=None, es_timestamp=None):
-    """Write the analysed data to Neo4j (and to Elasticsearch when es_client is given)."""
-    neo4j_ensure_indexes(session)
+                starttime, endtime, deletelog, policylist, es_client=None, es_timestamp=None,
+                host_names=None, host_conflicts=None, tohours=None):
+    """
+    Write the analysed data to Neo4j (and to Elasticsearch when es_client is given).
 
-    hosts_inv = {v: k for k, v in hosts.items()}
+    hosts: IP -> hostname mapping applied to event_set (build_host_mapping); host_names: every name
+    seen per IP; host_conflicts: IPs used by several hosts (kept as IP nodes).
+    """
+    neo4j_ensure_indexes(session)
+    host_names = host_names or {}
+    host_conflicts = host_conflicts or set()
+
+    # Node "hostname" property: the IP address(es) of a merged host, or the names of a reused IP.
+    # A single inverse dict kept only the last IP of a host with several addresses.
+    host_ips = {}
+    for ip, name in hosts.items():
+        host_ips.setdefault(name, set()).add(ip)
+    aliases = host_aliases(hosts)
     ip_rows = []
     for ipaddress in event_set["ipaddress"].drop_duplicates():
-        if ipaddress in hosts_inv:
-            hostname = hosts_inv[ipaddress]
+        if ipaddress in host_ips:
+            hostname = ",".join(sorted(host_ips[ipaddress]))
+        elif ipaddress in host_conflicts:
+            hostname = ",".join(sorted(host_names.get(ipaddress, {ipaddress})))
         else:
             hostname = ipaddress
+        # rule-engine flags recorded under the node's IP addresses belong to the merged host node
         ip_rows.append({"IP": ipaddress, "rank": ranks[ipaddress], "hostname": hostname,
-                        "status": engine.host_status(ipaddress) or "-"})
+                        "status": node_host_status(engine, ipaddress, aliases) or "-"})
         # add host data to Elasticsearch
         if es_client is not None:
             es_doc = es_doc_ip.format(**{"datetime": es_timestamp, "IP": ipaddress, "rank": ranks[ipaddress], "hostname": hostname})
@@ -4474,14 +4503,14 @@ def write_graph(session, event_set, event_set_bydate, username_set, admins, addu
         if not ustatus:
             ustatus = "-"
 
-        user_rows.append({"user": username[:-1], "rank": ranks[username], "rights": rights, "sid": sid, "status": ustatus,
+        user_rows.append({"user": username[:-1], "rank": ranks.get(username, 0.0), "rights": rights, "sid": sid, "status": ustatus,
                           "counts": ",".join(map(str, timelines[i*6])), "counts4624": ",".join(map(str, timelines[i*6+1])),
                           "counts4625": ",".join(map(str, timelines[i*6+2])), "counts4768": ",".join(map(str, timelines[i*6+3])),
                           "counts4769": ",".join(map(str, timelines[i*6+4])), "counts4776": ",".join(map(str, timelines[i*6+5])),
                           "detect": ",".join(map(str, detects[i]))})
         # add user data to Elasticsearch
         if es_client is not None:
-            es_doc = es_doc_user.format(**{"datetime": es_timestamp, "user": username[:-1], "rights": rights, "sid": sid, "status": ustatus, "rank": ranks[username]})
+            es_doc = es_doc_user.format(**{"datetime": es_timestamp, "user": username[:-1], "rights": rights, "sid": sid, "status": ustatus, "rank": ranks.get(username, 0.0)})
             post_es("logontracer-user-index", es_client, es_doc)
     neo4j_write_batches(session, statement_user_batch, user_rows)
 
@@ -4491,7 +4520,8 @@ def write_graph(session, event_set, event_set_bydate, username_set, admins, addu
     event_rows = [{"user": row["username"][:-1], "IP": row["ipaddress"], "id": _neo4j_value(row["eventid"]),
                    "logintype": _neo4j_value(row["logintype"]), "status": row["status"], "count": _neo4j_value(row["count"]),
                    "authname": row["authname"], "date": _neo4j_value(row["date"]), "servicename": row["servicename"],
-                   "ticketencryptiontype": row["ticketencryptiontype"]}
+                   "ticketencryptiontype": row["ticketencryptiontype"], "substatus": row["substatus"],
+                   "subject": row["subject"][:-1] if row["subject"].endswith("@") else row["subject"]}
                   for row in event_set_bydate.to_dict("records")]
     neo4j_write_batches(session, statement_r_batch, event_rows)
 
@@ -4508,6 +4538,13 @@ def write_graph(session, event_set, event_set_bydate, username_set, admins, addu
         session.run(statement_del, {"deletetime": deletelog[k], "user": deletelog[k + 1], "domain": deletelog[k + 2]})
 
     if len(policylist):
+        # Users that changed the audit policy (T1562.002) are linked even when they have no logon
+        # event: the relationship used to need an existing Username node, so the change was left
+        # unlinked. Machine accounts stay unlinked; their name is kept on the ID node.
+        if tohours is None:
+            tohours = int((endtime - starttime).total_seconds() / 3600)
+        zeros = ",".join(["0.0"] * (tohours + 1))
+        unlinked = 0
         id = 0
         for policy in policylist:
             if policy[2] in CATEGORY_IDs:
@@ -4519,13 +4556,247 @@ def write_graph(session, event_set, event_set_bydate, username_set, admins, addu
             else:
                 sub = policy[3]
             username = policy[1]
+            actor = policy[5] if len(policy) > 5 else (username[:-1] if username != "-" else "-")
             # add the policy id node to neo4j
-            session.run(statement_pl, {"id": id, "changetime": policy[0], "category": category, "sub": sub})
-            # add (username)-(policy)-(id) link to neo4j
-            session.run(statement_pr, {"user": username[:-1], "id": id, "date": policy[4]})
+            session.run(statement_pl, {"id": id, "changetime": policy[0], "category": category, "sub": sub,
+                                       "user": actor})
+            if username != "-":
+                # add (username)-(policy)-(id) link to neo4j
+                session.run(statement_pr_merge, {"user": username[:-1], "id": id, "date": policy[4],
+                                                 "rights": "system" if username in admins else "user",
+                                                 "sid": sids.get(username, "-"), "zeros": zeros})
+            else:
+                unlinked += 1
             id += 1
+        if unlinked:
+            logger.info("[+] {0} audit policy change(s) by machine accounts are kept on the ID node (user property) "
+                        "without a user link.".format(unlinked))
 
     logger.info("[+] Creation of a graph data finished.")
+
+
+# --- Logon event extraction (shared by the EVTX/XML and Elasticsearch paths) ---------------------
+
+# Events drawn as (host)-[Event]->(user) relationships.
+# 4771 (Kerberos pre-authentication failed) and 4648 (explicit credentials) were only seen by the
+# rule engine; hunting for Kerberos spraying and lateral movement needs them in the graph.
+GRAPH_EVENT_IDS = [4624, 4625, 4768, 4769, 4776, 4771, 4648]
+# Windows status codes: NTSTATUS for 4624/4625/4776 (0xc000006d) and Kerberos codes for
+# 4768/4769/4771 (0x6, 0x18, 0xf). Only 8-digit codes were accepted, so every Kerberos failure
+# code was stored as "-" and the MS14-068 query (status 0xf) could never match.
+STATUS_PATTERN = re.compile(r"\A0x[0-9a-fA-F]{1,8}\Z")
+SID_PATTERN = re.compile(r"\AS-[0-9\-]*\Z")
+# NULL SID: 4625 carries it as TargetUserSid. It must not replace the user's real SID, which is
+# used to show group membership changes on the user.
+NULL_SID = "S-1-0-0"
+LOCAL_TARGETS = {"localhost", "127.0.0.1", "::1", "-", ""}
+EVENT_COLUMNS = ["eventid", "ipaddress", "username", "logintype", "status", "authname", "servicename",
+                 "ticketencryptiontype", "substatus", "subject", "date"]
+EVENT_GROUP_KEYS = [c for c in EVENT_COLUMNS if c != "date"]
+
+
+def _graph_host(value):
+    """Normalise a client address or workstation name as the previous field loop did (None if rejected)."""
+    if value is None:
+        return None
+    if re.search(HCHECK, value) and not (re.search(IPv4_PATTERN, value) or re.search(r"\A::ffff:\d+\.\d+\.\d+\.\d+\Z", value)
+                                         or re.search(IPv6_PATTERN, value)):
+        return None
+    return value.split("@")[0].lower().replace("::ffff:", "").replace("\\", "")
+
+
+def _graph_user(value):
+    """Account name -> "name@" ("-" for machine accounts and invalid names), as in the graph."""
+    if value is None or re.search(UCHECK, value):
+        return "-"
+    name = value.split("@")[0]
+    if not name or name[-1:] == "$":
+        return "-"
+    return name.lower() + "@"
+
+
+def _computer_short_name(computer):
+    """'WS01.exemplo.pt' -> 'ws01' (same form as WorkstationName in 4624/4625)."""
+    if not computer:
+        return "-"
+    return computer.split(".")[0].lower() or "-"
+
+
+def extract_logon(eventid, fields, computer=None):
+    """
+    Turn one logon-type event into the values of a graph relationship, or None when it is not drawn.
+
+    fields: {Data Name: text} of the event; computer: System/Computer (used by 4648, whose source is
+    the machine that logged the event).
+    """
+    get = fields.get
+    result = {"ipaddress": "-", "hostname": "-", "username": "-", "domain": "-", "sid": "-", "logintype": 0,
+              "status": "-", "substatus": "-", "authname": "-", "servicename": "-",
+              "ticketencryptiontype": "-", "subject": "-"}
+
+    if eventid == 4648:
+        # Explicit credentials: the account whose credentials were used, from the machine that
+        # logged the event, towards TargetServerName (stored as servicename).
+        target = (get("TargetServerName") or "").strip().lower()
+        if target in LOCAL_TARGETS:
+            return None
+        result["ipaddress"] = _computer_short_name(computer)
+        result["servicename"] = target
+        result["subject"] = _graph_user(get("SubjectUserName"))
+    else:
+        address = _graph_host(get("IpAddress"))
+        if address is None or address == "-":
+            workstation = _graph_host(get("Workstation"))
+            if workstation is not None:
+                address = workstation
+        if address is not None:
+            result["ipaddress"] = address
+        hostname = _graph_host(get("WorkstationName"))
+        if hostname is not None:
+            result["hostname"] = hostname
+
+    result["username"] = _graph_user(get("TargetUserName"))
+    domain = get("TargetDomainName")
+    if domain is not None and not re.search(HCHECK, domain) and domain.strip():
+        result["domain"] = domain.upper()
+    for key in ("TargetUserSid", "TargetSid"):
+        sid = get(key)
+        if sid is not None and SID_PATTERN.search(sid) and sid != NULL_SID:
+            result["sid"] = sid
+    logon_type = get("LogonType")
+    if logon_type is not None and re.search(r"\A\d{1,2}\Z", logon_type):
+        result["logintype"] = int(logon_type)
+    status = get("Status")
+    if status is not None and STATUS_PATTERN.search(status.strip()):
+        result["status"] = status.strip().lower()
+    if eventid == 4625:
+        substatus = get("SubStatus")
+        if substatus is not None and STATUS_PATTERN.search(substatus.strip()):
+            result["substatus"] = substatus.strip().lower()
+    for key in ("AuthenticationPackageName", "PackageName"):
+        package = get(key)
+        if package is not None and re.search(r"\A\w*\Z", package):
+            result["authname"] = package
+    if eventid == 4771:
+        result["authname"] = "Kerberos"
+    if eventid in (4768, 4769):
+        if get("ServiceName") is not None:
+            result["servicename"] = get("ServiceName")
+        if get("TicketEncryptionType") is not None:
+            result["ticketencryptiontype"] = convert_ticket_encryption_type(get("TicketEncryptionType"))
+
+    if (result["username"] in ("-", "anonymous logon@") or result["ipaddress"] in ("::1", "127.0.0.1")
+            or (result["ipaddress"] == "-" and result["hostname"] == "-")):
+        return None
+    result["source"] = result["ipaddress"] if result["ipaddress"] != "-" else result["hostname"]
+    return result
+
+
+def _epoch(dt):
+    """
+    Epoch seconds of a naive wall-clock datetime (already shifted by -z), read as UTC.
+    datetime.timestamp() used the server's local time zone: values changed with the server's TZ and
+    were ambiguous around DST, and did not match the browser's filters when the two TZs differed.
+    """
+    return calendar.timegm(dt.timetuple())
+
+
+def build_host_mapping(hosts, host_names):
+    """
+    IP -> hostname mapping used to merge an IP node into its workstation name.
+
+    hosts keeps the last name seen per IP (cache format); host_names keeps every name. An IP seen with
+    more than one name (DHCP/VPN reuse) is not merged: merging attributed the whole period to the last
+    machine. Returns (mapping, conflicts).
+    """
+    if host_names:
+        conflicts = {ip for ip, names in host_names.items() if len(names) > 1}
+    else:
+        conflicts = set()
+    mapping = {ip: name for ip, name in hosts.items() if ip not in conflicts}
+    return mapping, conflicts
+
+
+def host_aliases(mapping):
+    """Graph node -> raw keys (IPs and the name itself) that the rule engine may have flagged."""
+    aliases = {}
+    for ip, name in mapping.items():
+        aliases.setdefault(name, {name}).add(ip)
+    return aliases
+
+
+def node_host_status(engine, node, aliases):
+    """Rule-engine flags of a host node, including those recorded under its IP addresses."""
+    labels = {}
+    for key in sorted(aliases.get(node, {node})):
+        for label, when in engine.host_flags.get(key, {}).items():
+            labels.setdefault(label, when)
+    return "".join("{0}({1}) ".format(label, when) for label, when in labels.items())
+
+
+_MEMBER_CN = re.compile(r"\ACN=((?:\\.|[^,])+)", re.IGNORECASE)
+
+
+def _member_user(member_name):
+    """'CN=Ana Silva,OU=...' -> 'ana silva@' (account named in a group change), '-' if unknown."""
+    match = _MEMBER_CN.search(member_name or "")
+    if not match:
+        return "-"
+    return _graph_user(re.sub(r"\\(.)", r"\1", match.group(1)))
+
+
+def record_group_change(eventid, fields, etime, addgroups, removegroups, member_names):
+    """
+    Group membership change (4728/4732/4756 add, 4729/4733/4757 remove), keyed by the member SID.
+
+    Every change is kept: assigning the last one only meant that, e.g., "added to Backup Operators"
+    then "added to Domain Admins" showed only the second. The member's name (MemberName CN) is kept
+    so accounts that never logged on can still be shown in the graph.
+    """
+    usid = fields.get("MemberSid") or "-"
+    if usid == "-" or not SID_PATTERN.search(usid):
+        return
+    groupname = fields.get("TargetUserName") or "-"
+    if re.search(UCHECK, groupname):
+        groupname = "-"
+    if eventid in (4728, 4732, 4756):
+        target, text = addgroups, "AddGroup: "
+    else:
+        target, text = removegroups, "RemoveGroup: "
+    text += groupname + "(" + etime.strftime("%Y-%m-%d %H:%M:%S") + ") "
+    if text not in target.get(usid, ""):
+        target[usid] = target.get(usid, "") + text
+    member = _member_user(fields.get("MemberName"))
+    if member != "-":
+        member_names[usid] = member
+
+
+def account_only_users(username_set, addusers, delusers, addgroups, removegroups, sids, member_names):
+    """
+    Accounts that were created, deleted or changed group membership but have no logon event.
+    They had no Username node, so "deleted or added users" could not show them (account creation
+    and privileged group changes: T1136 / T1098). Returns the new users and fills sids for them.
+    """
+    known = set(username_set)
+    sid_owner = {sid: user for user, sid in sids.items()}
+    extra = []
+    for user in list(addusers) + list(delusers):
+        if user != "-" and user not in known:
+            known.add(user)
+            extra.append(user)
+    for sid in list(addgroups) + list(removegroups):
+        if sid in sid_owner:
+            continue
+        user = member_names.get(sid, "-")
+        if user == "-":
+            continue
+        if user not in known:
+            known.add(user)
+            extra.append(user)
+        if user not in sids:
+            sids[user] = sid
+            sid_owner[sid] = user
+    return extra
 
 
 def _first_event_time(path):
@@ -4579,6 +4850,11 @@ def parse_evtx(evtx_list, case):
     if cache_loaded:
         logger.info("[+] Load cashe files.")
         event_set = pd.read_pickle(os.path.join(cache_dir, "event_set.pkl"))
+        # caches from older versions have no substatus/subject columns
+        for column in EVENT_COLUMNS:
+            if column not in event_set.columns:
+                event_set[column] = "-"
+        event_set = event_set[EVENT_COLUMNS]
         count_set = pd.read_pickle(os.path.join(cache_dir, "count_set.pkl"))
         ml_frame = pd.read_pickle(os.path.join(cache_dir, "ml_frame.pkl"))
         with open(os.path.join(cache_dir, "username_set.pkl"), "rb") as f:
@@ -4615,6 +4891,22 @@ def parse_evtx(evtx_list, case):
                 seen_records = pickle.load(f)
         else:
             logger.info("[+] Cache has no record index (older version): duplicates of earlier imports cannot be detected.")
+        # every hostname seen per IP (to keep reused IPs apart); older caches only have the last one
+        host_names = {}
+        if os.path.exists(os.path.join(cache_dir, "host_names.pkl")):
+            with open(os.path.join(cache_dir, "host_names.pkl"), "rb") as f:
+                host_names = pickle.load(f)
+        # domain names are upper-cased since this version; normalise older caches the same way
+        domains = list(dict.fromkeys(d.upper() for d in domains))
+        domain_set = [list(pair) for pair in dict.fromkeys((u, d.upper()) for u, d in domain_set)]
+        member_names = {}
+        if os.path.exists(os.path.join(cache_dir, "member_names.pkl")):
+            with open(os.path.join(cache_dir, "member_names.pkl"), "rb") as f:
+                member_names = pickle.load(f)
+        cache_meta = {}
+        if os.path.exists(os.path.join(cache_dir, "meta.pkl")):
+            with open(os.path.join(cache_dir, "meta.pkl"), "rb") as f:
+                cache_meta = pickle.load(f)
         # dcsync.pkl / dcshadow.pkl from older versions are ignored on purpose:
         # the previous heuristics flagged any 4662/5137 event (false positives).
         detection_state = None
@@ -4625,7 +4917,7 @@ def parse_evtx(evtx_list, case):
             starttime, endtime = pickle.load(f)
         sigma_results = []
     else:
-        event_set = pd.DataFrame(index=[], columns=["eventid", "ipaddress", "username", "logintype", "status", "authname", "servicename", "ticketencryptiontype", "date"])
+        event_set = pd.DataFrame(index=[], columns=EVENT_COLUMNS)
         count_set = pd.DataFrame(index=[], columns=["dates", "eventid", "username"])
         ml_frame = pd.DataFrame(index=[], columns=["date", "user", "host", "id"])
         username_set = []
@@ -4642,6 +4934,9 @@ def parse_evtx(evtx_list, case):
         removegroups = {}
         sids = {}
         hosts = {}
+        host_names = {}
+        member_names = {}
+        cache_meta = {}
         seen_records = {}
         detection_state = None
         starttime = None
@@ -4666,6 +4961,15 @@ def parse_evtx(evtx_list, case):
             sys.exit(1)
     else:
         tzone = 0
+
+    # --add appends to the case cache: mixing time zones would shift one import against the other
+    if cache_loaded:
+        if "timezone" in cache_meta and cache_meta["timezone"] != tzone:
+            logger.error("[!] This case was imported with time zone {0}; --add with time zone {1} would mix them. "
+                         "Use -z {0} or import into a new case.".format(cache_meta["timezone"], tzone))
+            sys.exit(1)
+        if "timezone" not in cache_meta:
+            logger.warning("[!] Case cache has no time zone (older version): make sure -z matches the earlier imports.")
 
     if args.fromdate:
         try:
@@ -4845,6 +5149,7 @@ def parse_evtx(evtx_list, case):
                 ###
                 elif eventid == 4719:
                     category = "-"
+                    actor = fields.get("SubjectUserName") or "-"
                     for data in event_data:
                         if data.get("Name") == "SubjectUserName" and data.text is not None and not re.search(UCHECK, data.text):
                             username = data.text.split("@")[0]
@@ -4856,39 +5161,16 @@ def parse_evtx(evtx_list, case):
                             category = data.text
                         if data.get("Name") == "SubcategoryGuid" and data.text is not None and re.search(r"\A{[\w\-]*}\Z", data.text):
                             guid = data.text
-                    policylist.append([etime.strftime("%Y-%m-%d %H:%M:%S"), username, category, guid.lower(), int(stime.timestamp())])
+                    # 6th field: the raw actor, kept on the ID node even when it is a machine account
+                    policylist.append([etime.strftime("%Y-%m-%d %H:%M:%S"), username, category, guid.lower(), _epoch(stime), actor])
                 ###
                 # Detect added users from specific group
                 #  EventID 4728: A member was added to a security-enabled global group
                 #  EventID 4732: A member was added to a security-enabled local group
                 #  EventID 4756: A member was added to a security-enabled universal group
                 ###
-                elif eventid in [4728, 4732, 4756]:
-                    groupname = "-"
-                    usid = "-"
-                    for data in event_data:
-                        if data.get("Name") == "TargetUserName" and data.text is not None and not re.search(UCHECK, data.text):
-                            groupname = data.text
-                        elif data.get("Name") == "MemberSid" and data.text is not None and data.text != "-" and re.search(r"\AS-[0-9\-]*\Z", data.text):
-                            usid = data.text
-                    if usid != "-":
-                        addgroups[usid] = "AddGroup: " + groupname + "(" + etime.strftime("%Y-%m-%d %H:%M:%S") + ") "
-                ###
-                # Detect removed users from specific group
-                #  EventID 4729: A member was removed from a security-enabled global group
-                #  EventID 4733: A member was removed from a security-enabled local group
-                #  EventID 4757: A member was removed from a security-enabled universal group
-                ###
-                elif eventid in [4729, 4733, 4757]:
-                    groupname = "-"
-                    usid = "-"
-                    for data in event_data:
-                        if data.get("Name") == "TargetUserName" and data.text is not None and not re.search(UCHECK, data.text):
-                            groupname = data.text
-                        elif data.get("Name") == "MemberSid" and data.text is not None and data.text != "-" and re.search(r"\AS-[0-9\-]*\Z", data.text):
-                            usid = data.text
-                    if usid != "-":
-                        removegroups[usid] = "RemoveGroup: " + groupname + "(" + etime.strftime("%Y-%m-%d %H:%M:%S") + ") "
+                elif eventid in [4728, 4732, 4756, 4729, 4733, 4757]:
+                    record_group_change(eventid, fields, etime, addgroups, removegroups, member_names)
                 # DCSync (4662) and DCShadow (5137/5141/4742) are evaluated by
                 # engine.process() above (detection.py).
                 ###
@@ -4899,73 +5181,27 @@ def parse_evtx(evtx_list, case):
                 #  EventID 4769: A Kerberos service ticket was requested
                 #  EventID 4776: The domain controller attempted to validate the credentials for an account
                 ###
-                elif eventid in LOGON_EVENT_IDS:
-                    servicename = "-"
-                    ticketencryptiontype = "-"
-                    for data in event_data:
-                        # parse IP Address
-                        if data.get("Name") in ["IpAddress", "Workstation"] and data.text is not None and (not re.search(HCHECK, data.text) or re.search(IPv4_PATTERN, data.text) or re.search(r"\A::ffff:\d+\.\d+\.\d+\.\d+\Z", data.text) or re.search(IPv6_PATTERN, data.text)):
-                            ipaddress = data.text.split("@")[0]
-                            ipaddress = ipaddress.lower().replace("::ffff:", "")
-                            ipaddress = ipaddress.replace("\\", "")
-                        # Parse hostname
-                        if data.get("Name") == "WorkstationName" and data.text is not None and (not re.search(HCHECK, data.text) or re.search(IPv4_PATTERN, data.text) or re.search(r"\A::ffff:\d+\.\d+\.\d+\.\d+\Z", data.text) or re.search(IPv6_PATTERN, data.text)):
-                            hostname = data.text.split("@")[0]
-                            hostname = hostname.lower().replace("::ffff:", "")
-                            hostname = hostname.replace("\\", "")
-                        # Parse username
-                        if data.get("Name") == "TargetUserName" and data.text is not None and not re.search(UCHECK, data.text):
-                            username = data.text.split("@")[0]
-                            if username[-1:] not in "$":
-                                username = username.lower() + "@"
-                            else:
-                                username = "-"
-                        # Parse targeted domain name
-                        if data.get("Name") == "TargetDomainName" and data.text is not None and not re.search(HCHECK, data.text):
-                            domain = data.text
-                        # parse trageted user SID
-                        if data.get("Name") in ["TargetUserSid", "TargetSid"] and data.text is not None and re.search(r"\AS-[0-9\-]*\Z", data.text):
-                            sid = data.text
-                        # parse lonon type
-                        if data.get("Name") == "LogonType" and data.text is not None and re.search(r"\A\d{1,2}\Z", data.text):
-                            logintype = int(data.text)
-                        # parse status
-                        if data.get("Name") == "Status" and data.text is not None and re.search(r"\A0x\w{8}\Z", data.text):
-                            status = data.text
-                        # parse Authentication package name
-                        if data.get("Name") in ("AuthenticationPackageName", "PackageName") and data.text is not None and re.search(r"\A\w*\Z", data.text):
-                            authname = data.text
-                        # parse Service Name for EventID 4768 and 4769
-                        if eventid in [4768, 4769] and data.get("Name") == "ServiceName" and data.text is not None:
-                            servicename = data.text
-                        # parse Ticket Encryption Type for EventID 4768 and 4769
-                        if eventid in [4768, 4769] and data.get("Name") == "TicketEncryptionType" and data.text is not None:
-                            ticketencryptiontype = convert_ticket_encryption_type(data.text)
-
-                    # username is already normalised ("name@"), so compare with the normalised form
-                    if username != "-" and username != "anonymous logon@" and ipaddress != "::1" and ipaddress != "127.0.0.1" and (ipaddress != "-" or hostname != "-"):
+                elif eventid in GRAPH_EVENT_IDS:
+                    logon = extract_logon(eventid, fields, node.findtext("System/Computer"))
+                    if logon is not None:
+                        username = logon["username"]
+                        domain = logon["domain"]
+                        ipaddress = logon["ipaddress"]
+                        hostname = logon["hostname"]
                         # accumulate event data for batch processing
-                        if ipaddress != "-":
-                            batch_events.append([eventid, ipaddress, username, logintype, status, authname, servicename, ticketencryptiontype, int(stime.timestamp())])
-                            batch_ml_events.append([etime.strftime("%Y-%m-%d %H:%M:%S"), username, ipaddress, eventid])
-                        else:
-                            batch_events.append([eventid, hostname, username, logintype, status, authname, servicename, ticketencryptiontype, int(stime.timestamp())])
-                            batch_ml_events.append([etime.strftime("%Y-%m-%d %H:%M:%S"), username, hostname, eventid])
-                        
-                        batch_count_events.append([stime.strftime("%Y-%m-%d %H:%M:%S"), eventid, username])
+                        batch_events.append([eventid, logon["source"], username, logon["logintype"], logon["status"],
+                                             logon["authname"], logon["servicename"], logon["ticketencryptiontype"],
+                                             logon["substatus"], logon["subject"], _epoch(stime)])
+                        # The HMM and ChangeFinder models only know the five original logon events.
+                        if eventid in HMM_SYMBOLS:
+                            batch_ml_events.append([etime.strftime("%Y-%m-%d %H:%M:%S"), username, logon["source"], eventid])
+                            batch_count_events.append([stime.strftime("%Y-%m-%d %H:%M:%S"), eventid, username])
 
                         # Process batch when it reaches batch_size
                         if len(batch_events) >= batch_size:
-                            # Create DataFrames from batch data
-                            batch_df = pd.DataFrame(batch_events, columns=event_set.columns)
-                            batch_ml_df = pd.DataFrame(batch_ml_events, columns=ml_frame.columns)
-                            batch_count_df = pd.DataFrame(batch_count_events, columns=count_set.columns)
-                            
-                            event_parts.append(batch_df)
-                            ml_parts.append(batch_ml_df)
-                            count_parts.append(batch_count_df)
-                            
-                            # Clear batch lists
+                            event_parts.append(pd.DataFrame(batch_events, columns=EVENT_COLUMNS))
+                            ml_parts.append(pd.DataFrame(batch_ml_events, columns=ml_frame.columns))
+                            count_parts.append(pd.DataFrame(batch_count_events, columns=count_set.columns))
                             batch_events.clear()
                             batch_ml_events.clear()
                             batch_count_events.clear()
@@ -4982,13 +5218,15 @@ def parse_evtx(evtx_list, case):
                             domains_seen.add(domain)
                             domains.append(domain)
 
-                        if sid != "-":
-                            sids[username] = sid
+                        # never replace a real SID with the NULL SID (extract_logon drops it)
+                        if logon["sid"] != "-":
+                            sids[username] = logon["sid"]
 
                         if hostname != "-" and ipaddress != "-":
                             hosts[ipaddress] = hostname
+                            host_names.setdefault(ipaddress, set()).add(hostname)
 
-                        if authname == "NTLM" and username not in ntmlauth_seen:
+                        if logon["authname"] == "NTLM" and username not in ntmlauth_seen:
                             ntmlauth_seen.add(username)
                             ntmlauth.append(username)
                 ###
@@ -5059,7 +5297,7 @@ def parse_evtx(evtx_list, case):
 
     # Process remaining events in batches (final batch)
     if batch_events:
-        batch_df = pd.DataFrame(batch_events, columns=event_set.columns)
+        batch_df = pd.DataFrame(batch_events, columns=EVENT_COLUMNS)
         batch_ml_df = pd.DataFrame(batch_ml_events, columns=ml_frame.columns)
         batch_count_df = pd.DataFrame(batch_count_events, columns=count_set.columns)
         
@@ -5121,19 +5359,31 @@ def parse_evtx(evtx_list, case):
         pickle.dump(hosts, f)
     with open(os.path.join(cache_dir, "seen_records.pkl"), "wb") as f:
         pickle.dump(seen_records, f)
+    with open(os.path.join(cache_dir, "host_names.pkl"), "wb") as f:
+        pickle.dump(host_names, f)
+    with open(os.path.join(cache_dir, "member_names.pkl"), "wb") as f:
+        pickle.dump(member_names, f)
+    with open(os.path.join(cache_dir, "meta.pkl"), "wb") as f:
+        pickle.dump({"timezone": tzone}, f)
     with open(os.path.join(cache_dir, "detections.pkl"), "wb") as f:
         pickle.dump(engine.export_state(), f)
     with open(os.path.join(cache_dir, "date.pkl"), "wb") as f:
         pickle.dump([starttime, endtime], f)
 
-    if hosts:
-        event_set = event_set.replace(hosts)
+    # IP -> workstation name merge. Only the address column is rewritten (replace() on the whole frame
+    # touched every column), and IPs seen with several names are kept as IP nodes.
+    host_mapping, host_conflicts = build_host_mapping(hosts, host_names)
+    if host_conflicts:
+        logger.warning("[!] {0} IP address(es) were used by more than one host (DHCP/VPN reuse); they are kept as "
+                       "IP nodes instead of being merged into one host.".format(len(host_conflicts)))
+    if host_mapping:
+        event_set["ipaddress"] = event_set["ipaddress"].replace(host_mapping)
 
     event_set_bydate = event_set
-    event_set_bydate["count"] = event_set_bydate.groupby(["eventid", "ipaddress", "username", "logintype", "status", "authname", "servicename", "ticketencryptiontype", "date"])["eventid"].transform("count")
+    event_set_bydate["count"] = event_set_bydate.groupby(EVENT_GROUP_KEYS + ["date"])["eventid"].transform("count")
     event_set_bydate = event_set_bydate.drop_duplicates()
     event_set = event_set.drop("date", axis=1)
-    event_set["count"] = event_set.groupby(["eventid", "ipaddress", "username", "logintype", "status", "authname", "servicename", "ticketencryptiontype"])["eventid"].transform("count")
+    event_set["count"] = event_set.groupby(EVENT_GROUP_KEYS)["eventid"].transform("count")
     event_set = event_set.drop_duplicates()
     count_set["count"] = count_set.groupby(["dates", "eventid", "username"])["dates"].transform("count")
     count_set = count_set.drop_duplicates()
@@ -5162,12 +5412,19 @@ def parse_evtx(evtx_list, case):
         logger.info("[+] Created Sigma scan results file {0}.".format(output_path))
 
     # Learning event logs using Hidden Markov Model
-    if hosts:
-        ml_frame = ml_frame.replace(hosts)
+    if host_mapping:
+        ml_frame["host"] = ml_frame["host"].replace(host_mapping)
     ml_frame = ml_frame.sort_values(by="date")
     if args.learn:
         logger.info("[+] Learning event logs using Hidden Markov Model.")
         learnhmm(ml_frame, username_set, datetime.datetime(*starttime.timetuple()[:3]))
+
+    # Accounts created/deleted or moved between groups without any logon still get a user node
+    # (empty timeline, rank 0) so they appear in the graph and in "deleted or added users".
+    extra_users = account_only_users(username_set, addusers, delusers, addgroups, removegroups, sids, member_names)
+    if extra_users:
+        logger.info("[+] {0} account(s) with account or group changes but no logon event added to the graph.".format(len(extra_users)))
+        username_set = username_set + extra_users
 
     # Calculate ChangeFinder
     logger.info("[+] Calculate ChangeFinder.")
@@ -5179,16 +5436,19 @@ def parse_evtx(evtx_list, case):
 
     # Calculate PageRank
     logger.info("[+] Calculate PageRank.")
+    # host flags are keyed by the raw source (IP); map them to the node they were merged into
     ranks = pagerank(event_set, admins, detect_hmm, detect_cf, ntmlauth,
-                     engine.high_severity_users() | engine.high_severity_hosts())
+                     engine.high_severity_users() | {host_mapping.get(h, h) for h in engine.high_severity_hosts()})
 
     # Report rule-based detections (also those whose entity is not a graph node)
     for _user in sorted(engine.user_flags):
         logger.info("[+] Detection user {0}: {1}{2}".format(
             _user, engine.user_status(_user), "" if _user in ranks else "(not in graph)"))
     for _host in sorted(engine.host_flags):
+        _node = host_mapping.get(_host, _host)
         logger.info("[+] Detection host {0}: {1}{2}".format(
-            _host, engine.host_status(_host), "" if _host in ranks else "(not in graph)"))
+            _host, engine.host_status(_host),
+            ("" if _node == _host else "(node {0})".format(_node)) if _node in ranks else "(not in graph)"))
 
     # Create node
     logger.info("[+] Creating a graph data.")
@@ -5237,15 +5497,16 @@ def parse_evtx(evtx_list, case):
         es_timestamp = datetime.datetime.now().strftime('%Y-%m-%dT%H:%M:%S.%fZ')
 
     write_graph(session, event_set, event_set_bydate, username_set, admins, addusers, delusers, addgroups,
-                removegroups, sids, hosts, domains, domain_set_uniq, timelines, detects, ranks, engine,
-                starttime, endtime, deletelog, policylist,
+                removegroups, sids, host_mapping, domains, domain_set_uniq, timelines, detects, ranks, engine,
+                starttime, endtime, deletelog, policylist, host_names=host_names, host_conflicts=host_conflicts,
+                tohours=tohours,
                 es_client=client if args.postes else None,
                 es_timestamp=es_timestamp if args.postes else None)
 
 # Parse from Elastic Search cluster
 # Porting by 0xThiebaut
 def parse_es(case):        
-    event_set = pd.DataFrame(index=[], columns=["eventid", "ipaddress", "username", "logintype", "status", "authname", "servicename", "ticketencryptiontype", "date"])
+    event_set = pd.DataFrame(index=[], columns=EVENT_COLUMNS)
     count_set = pd.DataFrame(index=[], columns=["dates", "eventid", "username"])
     ml_frame = pd.DataFrame(index=[], columns=["date", "user", "host", "id"])
     username_set = []
@@ -5261,6 +5522,8 @@ def parse_es(case):
     removegroups = {}
     sids = {}
     hosts = {}
+    host_names = {}
+    member_names = {}
     engine = new_detection_engine()
     count = 0
     starttime = None
@@ -5423,11 +5686,7 @@ def parse_es(case):
             #  EventID 4726: A user account was deleted
             ###
             elif eventid in [4720, 4726]:
-                username = event.event_data.TargetUserName.split("@")[0]
-                if username[-1:] not in "$":
-                    username = username.lower() + "@"
-                else:
-                    username = "-"
+                username = _graph_user(fields.get("TargetUserName"))
                 if eventid == 4720:
                     addusers[username] = etime.strftime("%Y-%m-%d %H:%M:%S")
                 else:
@@ -5437,34 +5696,20 @@ def parse_es(case):
             #  EventID 4719: System audit policy was changed
             ###
             elif eventid == 4719:
-                username = event.event_data.SubjectUserName.split("@")[0]
-                if username[-1:] not in "$":
-                    username = username.lower() + "@"
-                else:
-                    username = "-"
-                category = event.event_data.CategoryId
-                guid = event.event_data.SubcategoryGuid
-                policylist.append([etime.strftime("%Y-%m-%d %H:%M:%S"), username, category, guid.lower(), int(stime.timestamp())])
+                # fields instead of attribute access: a missing field raised AttributeError and stopped the import
+                actor = fields.get("SubjectUserName") or "-"
+                username = _graph_user(actor)
+                category = fields.get("CategoryId") or "-"
+                guid = (fields.get("SubcategoryGuid") or "-").lower()
+                policylist.append([etime.strftime("%Y-%m-%d %H:%M:%S"), username, category, guid, _epoch(stime), actor])
             ###
             # Detect added users from specific group
             #  EventID 4728: A member was added to a security-enabled global group
             #  EventID 4732: A member was added to a security-enabled local group
             #  EventID 4756: A member was added to a security-enabled universal group
             ###
-            elif eventid in [4728, 4732, 4756]:
-                groupname = event.event_data.TargetUserName
-                usid = event.event_data.MemberSid
-                addgroups[usid] = "AddGroup: " + groupname + "(" + etime.strftime("%Y-%m-%d %H:%M:%S") + ") "
-            ###
-            # Detect removed users from specific group
-            #  EventID 4729: A member was removed from a security-enabled global group
-            #  EventID 4733: A member was removed from a security-enabled local group
-            #  EventID 4757: A member was removed from a security-enabled universal group
-            ###
-            elif eventid in [4729, 4733, 4757]:
-                groupname = event.event_data.TargetUserName
-                usid = event.event_data.MemberSid
-                removegroups[usid] = "RemoveGroup: " + groupname + "(" + etime.strftime("%Y-%m-%d %H:%M:%S") + ") "
+            elif eventid in [4728, 4732, 4756, 4729, 4733, 4757]:
+                record_group_change(eventid, fields, etime, addgroups, removegroups, member_names)
             # DCSync / DCShadow: evaluated by engine.process() above (detection.py).
             ###
             # Parse logon logs
@@ -5474,57 +5719,21 @@ def parse_es(case):
             #  EventID 4769: A Kerberos service ticket was requested
             #  EventID 4776: The domain controller attempted to validate the credentials for an account
             ###
-            elif eventid in LOGON_EVENT_IDS:
-                servicename = "-"
-                ticketencryptiontype = "-"
-                for data in event_data:
-                    # parse IP Address
-                    if data.get("Name") in ["IpAddress", "Workstation"] and data.text is not None and (not re.search(HCHECK, data.text) or re.search(IPv4_PATTERN, data.text) or re.search(r"\A::ffff:\d+\.\d+\.\d+\.\d+\Z", data.text) or re.search(IPv6_PATTERN, data.text)):
-                        ipaddress = data.text.split("@")[0]
-                        ipaddress = ipaddress.lower().replace("::ffff:", "")
-                        ipaddress = ipaddress.replace("\\", "")
-                    # Parse hostname
-                    if data.get("Name") == "WorkstationName" and data.text is not None and (not re.search(HCHECK, data.text) or re.search(IPv4_PATTERN, data.text) or re.search(r"\A::ffff:\d+\.\d+\.\d+\.\d+\Z", data.text) or re.search(IPv6_PATTERN, data.text)):
-                        hostname = data.text.split("@")[0]
-                        hostname = hostname.lower().replace("::ffff:", "")
-                        hostname = hostname.replace("\\", "")
-                    # Parse username
-                    if data.get("Name") == "TargetUserName" and data.text is not None and not re.search(UCHECK, data.text):
-                        username = data.text.split("@")[0]
-                        if username[-1:] not in "$":
-                            username = username.lower() + "@"
-                        else:
-                            username = "-"
-                    # Parse targeted domain name
-                    if data.get("Name") == "TargetDomainName" and data.text is not None and not re.search(HCHECK, data.text):
-                        domain = data.text
-                    # parse trageted user SID
-                    if data.get("Name") in ["TargetUserSid", "TargetSid"] and data.text is not None and re.search(r"\AS-[0-9\-]*\Z", data.text):
-                        sid = data.text
-                    # parse lonon type
-                    if data.get("Name") == "LogonType" and data.text is not None and re.search(r"\A\d{1,2}\Z", data.text):
-                        logintype = int(data.text)
-                    # parse status
-                    if data.get("Name") == "Status" and data.text is not None and re.search(r"\A0x\w{8}\Z", data.text):
-                        status = data.text
-                    # parse Authentication package name
-                    if data.get("Name") in ("AuthenticationPackageName", "PackageName") and data.text is not None and re.search(r"\A\w*\Z", data.text):
-                        authname = data.text
-                    # parse Service Name for EventID 4768 and 4769
-                    if eventid in [4768, 4769] and data.get("Name") == "ServiceName" and data.text is not None:
-                        servicename = data.text
-                    # parse Ticket encryption type for EventID 4768 and 4769
-                    if eventid in [4768, 4769] and data.get("Name") == "TicketEncryptionType" and data.text is not None:
-                        ticketencryptiontype = convert_ticket_encryption_type(data.text)
-
-                # username is already normalised ("name@"), so compare with the normalised form
-                if username != "-" and username != "anonymous logon@" and ipaddress != "::1" and ipaddress != "127.0.0.1" and (ipaddress != "-" or hostname != "-"):
+            elif eventid in GRAPH_EVENT_IDS:
+                logon = extract_logon(eventid, fields, getattr(event, "computer_name", None))
+                if logon is not None:
+                    username = logon["username"]
+                    domain = logon["domain"]
+                    ipaddress = logon["ipaddress"]
+                    hostname = logon["hostname"]
                     # Rows are collected and turned into DataFrames once after the loop: a pd.concat per
                     # event copied the whole frame every time (quadratic in the number of events).
-                    source = ipaddress if ipaddress != "-" else hostname
-                    event_rows.append([eventid, source, username, logintype, status, authname, servicename, ticketencryptiontype, int(stime.timestamp())])
-                    ml_rows.append([etime.strftime("%Y-%m-%d %H:%M:%S"), username, source, eventid])
-                    count_rows.append([stime.strftime("%Y-%m-%d %H:%M:%S"), eventid, username])
+                    event_rows.append([eventid, logon["source"], username, logon["logintype"], logon["status"],
+                                       logon["authname"], logon["servicename"], logon["ticketencryptiontype"],
+                                       logon["substatus"], logon["subject"], _epoch(stime)])
+                    if eventid in HMM_SYMBOLS:
+                        ml_rows.append([etime.strftime("%Y-%m-%d %H:%M:%S"), username, logon["source"], eventid])
+                        count_rows.append([stime.strftime("%Y-%m-%d %H:%M:%S"), eventid, username])
 
                     if domain != "-" and (username, domain) not in domain_pairs_seen:
                         domain_pairs_seen.add((username, domain))
@@ -5537,15 +5746,16 @@ def parse_es(case):
                     if domain not in domains and domain != "-":
                         domains.append(domain)
 
-                    if sid != "-":
-                        sids[username] = sid
+                    if logon["sid"] != "-":
+                        sids[username] = logon["sid"]
 
                     if hostname != "-" and ipaddress != "-":
                         hosts[ipaddress] = hostname
+                        host_names.setdefault(ipaddress, set()).add(hostname)
 
-                    if authname == "NTLM" and username not in ntmlauth:
+                    if logon["authname"] == "NTLM" and username not in ntmlauth:
                         ntmlauth.append(username)
-                                        
+
         ###
         # Detect the audit log deletion
         # EventID 1102: The audit log was cleared
@@ -5571,7 +5781,7 @@ def parse_es(case):
                 deletelog.append("-")
 
     if event_rows:
-        event_set = pd.concat([event_set, pd.DataFrame(event_rows, columns=event_set.columns)], ignore_index=True)
+        event_set = pd.concat([event_set, pd.DataFrame(event_rows, columns=EVENT_COLUMNS)], ignore_index=True)
         ml_frame = pd.concat([ml_frame, pd.DataFrame(ml_rows, columns=ml_frame.columns)], ignore_index=True)
         count_set = pd.concat([count_set, pd.DataFrame(count_rows, columns=count_set.columns)], ignore_index=True)
     print("\n[+] Load finished.")
@@ -5585,25 +5795,38 @@ def parse_es(case):
 
     tohours = int((endtime - starttime).total_seconds() / 3600)
 
-    if hosts:
-        event_set = event_set.replace(hosts)
+    # IP -> workstation name merge. Only the address column is rewritten (replace() on the whole frame
+    # touched every column), and IPs seen with several names are kept as IP nodes.
+    host_mapping, host_conflicts = build_host_mapping(hosts, host_names)
+    if host_conflicts:
+        logger.warning("[!] {0} IP address(es) were used by more than one host (DHCP/VPN reuse); they are kept as "
+                       "IP nodes instead of being merged into one host.".format(len(host_conflicts)))
+    if host_mapping:
+        event_set["ipaddress"] = event_set["ipaddress"].replace(host_mapping)
     event_set_bydate = event_set
-    event_set_bydate["count"] = event_set_bydate.groupby(["eventid", "ipaddress", "username", "logintype", "status", "authname", "servicename", "ticketencryptiontype", "date"])["eventid"].transform("count")
+    event_set_bydate["count"] = event_set_bydate.groupby(EVENT_GROUP_KEYS + ["date"])["eventid"].transform("count")
     event_set_bydate = event_set_bydate.drop_duplicates()
     event_set = event_set.drop("date", axis=1)
-    event_set["count"] = event_set.groupby(["eventid", "ipaddress", "username", "logintype", "status", "authname", "servicename", "ticketencryptiontype"])["eventid"].transform("count")
+    event_set["count"] = event_set.groupby(EVENT_GROUP_KEYS)["eventid"].transform("count")
     event_set = event_set.drop_duplicates()
     count_set["count"] = count_set.groupby(["dates", "eventid", "username"])["dates"].transform("count")
     count_set = count_set.drop_duplicates()
     domain_set_uniq = list(map(list, set(map(tuple, domain_set))))
 
     # Learning event logs using Hidden Markov Model
-    if hosts:
-        ml_frame = ml_frame.replace(hosts)
+    if host_mapping:
+        ml_frame["host"] = ml_frame["host"].replace(host_mapping)
     ml_frame = ml_frame.sort_values(by="date")
     if args.learn:
         logger.info("[+] Learning event logs using Hidden Markov Model.")
         learnhmm(ml_frame, username_set, datetime.datetime(*starttime.timetuple()[:3]))
+
+    # Accounts created/deleted or moved between groups without any logon still get a user node
+    # (empty timeline, rank 0) so they appear in the graph and in "deleted or added users".
+    extra_users = account_only_users(username_set, addusers, delusers, addgroups, removegroups, sids, member_names)
+    if extra_users:
+        logger.info("[+] {0} account(s) with account or group changes but no logon event added to the graph.".format(len(extra_users)))
+        username_set = username_set + extra_users
 
     # Calculate ChangeFinder
     logger.info("[+] Calculate ChangeFinder.")
@@ -5615,16 +5838,19 @@ def parse_es(case):
 
     # Calculate PageRank
     logger.info("[+] Calculate PageRank.")
+    # host flags are keyed by the raw source (IP); map them to the node they were merged into
     ranks = pagerank(event_set, admins, detect_hmm, detect_cf, ntmlauth,
-                     engine.high_severity_users() | engine.high_severity_hosts())
+                     engine.high_severity_users() | {host_mapping.get(h, h) for h in engine.high_severity_hosts()})
 
     # Report rule-based detections (also those whose entity is not a graph node)
     for _user in sorted(engine.user_flags):
         logger.info("[+] Detection user {0}: {1}{2}".format(
             _user, engine.user_status(_user), "" if _user in ranks else "(not in graph)"))
     for _host in sorted(engine.host_flags):
+        _node = host_mapping.get(_host, _host)
         logger.info("[+] Detection host {0}: {1}{2}".format(
-            _host, engine.host_status(_host), "" if _host in ranks else "(not in graph)"))
+            _host, engine.host_status(_host),
+            ("" if _node == _host else "(node {0})".format(_node)) if _node in ranks else "(not in graph)"))
 
     # Create node
     logger.info("[+] Creating a graph data.")
@@ -5651,8 +5877,9 @@ def parse_es(case):
         es_timestamp = datetime.datetime.now().strftime('%Y-%m-%dT%H:%M:%S.%fZ')
 
     write_graph(session, event_set, event_set_bydate, username_set, admins, addusers, delusers, addgroups,
-                removegroups, sids, hosts, domains, domain_set_uniq, timelines, detects, ranks, engine,
-                starttime, endtime, deletelog, policylist,
+                removegroups, sids, host_mapping, domains, domain_set_uniq, timelines, detects, ranks, engine,
+                starttime, endtime, deletelog, policylist, host_names=host_names, host_conflicts=host_conflicts,
+                tohours=tohours,
                 es_client=client if args.postes else None,
                 es_timestamp=es_timestamp if args.postes else None)
 

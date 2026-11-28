@@ -40,7 +40,7 @@ DCSHADOW_OBJECT_CLASSES = ("ntdsdsa", "server")
 # Ticket encryption types considered weak (RC4)
 WEAK_KERBEROS_ETYPES = ("0x17", "0x18", "23", "24")
 
-# 4625 Status/SubStatus and 4771 FailureCode values that mean "wrong password"
+# 4625 Status/SubStatus and 4771 Status (Failure Code) values that mean "wrong password"
 # or "unknown user" (spraying/brute force), not lockouts or disabled accounts.
 BAD_CREDENTIAL_CODES = ("0xc000006a", "0xc0000064", "0x18", "0x6")
 
@@ -327,7 +327,9 @@ class DetectionEngine:
         self._failed_logon(etime, f, (_lower(f.get("Status")), _lower(f.get("SubStatus"))))
 
     def _r4771(self, etime, f):
-        self._failed_logon(etime, f, (_lower(f.get("FailureCode")),))
+        # The 4771 XML field is "Status" (shown as "Failure Code" in Event Viewer); reading
+        # "FailureCode" meant Kerberos pre-auth spraying was never detected on real logs.
+        self._failed_logon(etime, f, (_lower(f.get("Status") or f.get("FailureCode")),))
 
     def _r4624(self, etime, f):
         user = self.normalize_user(f.get("TargetUserName") or "")

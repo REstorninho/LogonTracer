@@ -119,7 +119,8 @@ class _FakeSession:
 def test_write_graph_writes_every_audit_log_clear():
     event_set = pd.DataFrame({"eventid": [4624], "ipaddress": ["192.0.2.1"], "username": ["ana@"], "logintype": [3],
                               "status": ["-"], "authname": ["NTLM"], "servicename": ["-"],
-                              "ticketencryptiontype": ["-"], "count": [np.int64(2)]})
+                              "ticketencryptiontype": ["-"], "substatus": ["-"], "subject": ["-"],
+                              "count": [np.int64(2)]})
     by_date = event_set.assign(date=[np.int64(1767225600)])
     session = _FakeSession()
     deletelog = ["2026-01-01 10:00:00", "ana", "EXEMPLO", "2026-01-02 11:00:00", "-", "-"]
@@ -165,3 +166,156 @@ def test_load_sigma_ignores_only_non_rule_folders(tmp_path):
     titles = {r[2] for r in rules}
     assert "Kept rule" in titles
     assert "Ignored rule" not in titles
+
+
+# --- Threat-hunting event extraction --------------------------------------------------
+
+def test_kerberos_failure_codes_are_kept():
+    # Only 8-digit codes were accepted: 0x18 (bad password), 0x6 (unknown user), 0xf (MS14-068) became "-"
+    for code in ("0x18", "0x6", "0xF", "0xc000006d"):
+        r = lt.extract_logon(4768, {"TargetUserName": "ana", "IpAddress": "::ffff:192.0.2.10", "Status": code})
+        assert r["status"] == code.lower()
+
+
+def test_4625_substatus_separates_spray_from_enumeration():
+    base = {"TargetUserName": "ana", "IpAddress": "192.0.2.10", "Status": "0xC000006D", "LogonType": "3"}
+    assert lt.extract_logon(4625, dict(base, SubStatus="0xC000006A"))["substatus"] == "0xc000006a"
+    assert lt.extract_logon(4625, dict(base, SubStatus="0xC0000064"))["substatus"] == "0xc0000064"
+    assert lt.extract_logon(4624, dict(base, SubStatus="0x0"))["substatus"] == "-"
+
+
+def test_null_sid_is_ignored():
+    r = lt.extract_logon(4625, {"TargetUserName": "ana", "IpAddress": "192.0.2.10", "TargetUserSid": "S-1-0-0"})
+    assert r["sid"] == "-"
+    r = lt.extract_logon(4624, {"TargetUserName": "ana", "IpAddress": "192.0.2.10", "TargetUserSid": "S-1-5-21-1-2-3-1001"})
+    assert r["sid"] == "S-1-5-21-1-2-3-1001"
+
+
+def test_4771_and_4648_are_graph_events():
+    r = lt.extract_logon(4771, {"TargetUserName": "ana", "IpAddress": "::ffff:192.0.2.20", "Status": "0x18"})
+    assert (r["source"], r["username"], r["status"], r["authname"]) == ("192.0.2.20", "ana@", "0x18", "Kerberos")
+    r = lt.extract_logon(4648, {"SubjectUserName": "rui", "TargetUserName": "adm_ana", "TargetServerName": "SRV01.exemplo.pt"},
+                         computer="WS01.exemplo.pt")
+    assert (r["source"], r["username"], r["servicename"], r["subject"]) == ("ws01", "adm_ana@", "srv01.exemplo.pt", "rui@")
+    assert lt.extract_logon(4648, {"SubjectUserName": "rui", "TargetUserName": "ana", "TargetServerName": "localhost"},
+                            computer="WS01") is None
+
+
+def test_extract_logon_filters_like_before():
+    assert lt.extract_logon(4624, {"TargetUserName": "ANONYMOUS LOGON", "IpAddress": "192.0.2.1"}) is None
+    assert lt.extract_logon(4624, {"TargetUserName": "WS01$", "IpAddress": "192.0.2.1"}) is None
+    assert lt.extract_logon(4624, {"TargetUserName": "ana", "IpAddress": "127.0.0.1"}) is None
+    r = lt.extract_logon(4776, {"TargetUserName": "ana", "Workstation": "WS02", "Status": "0x0"})
+    assert r["source"] == "ws02"
+    r = lt.extract_logon(4624, {"TargetUserName": "Ana", "IpAddress": "-", "WorkstationName": "WS03",
+                                "TargetDomainName": "exemplo"})
+    assert (r["source"], r["username"], r["domain"]) == ("ws03", "ana@", "EXEMPLO")
+
+
+def test_epoch_does_not_depend_on_server_time_zone():
+    import time
+    dt = datetime.datetime(2026, 3, 29, 1, 0, 0)   # DST change in Europe/Lisbon
+    old_tz = os.environ.get("TZ")
+    try:
+        values = set()
+        for tz in ("UTC", "Europe/Lisbon", "Asia/Tokyo"):
+            os.environ["TZ"] = tz
+            time.tzset()
+            values.add(lt._epoch(dt))
+        assert values == {1774746000}
+    finally:
+        if old_tz is None:
+            os.environ.pop("TZ", None)
+        else:
+            os.environ["TZ"] = old_tz
+        time.tzset()
+
+
+# --- Host attribution ------------------------------------------------------------------
+
+def test_reused_ip_is_not_merged():
+    hosts = {"192.0.2.5": "ws02", "192.0.2.6": "ws03"}
+    names = {"192.0.2.5": {"ws01", "ws02"}, "192.0.2.6": {"ws03"}}
+    mapping, conflicts = lt.build_host_mapping(hosts, names)
+    assert mapping == {"192.0.2.6": "ws03"}
+    assert conflicts == {"192.0.2.5"}
+
+
+def _write(session, engine, event_set, hosts, policylist=(), host_names=None, conflicts=None, admins=()):
+    by_date = event_set.assign(date=[np.int64(1767225600)] * len(event_set))
+    users = list(dict.fromkeys(event_set["username"]))
+    ranks = {u: 0.5 for u in users}
+    ranks.update({ip: 0.5 for ip in event_set["ipaddress"]})
+    lt.write_graph(session, event_set, by_date, users, list(admins), {}, {}, {}, {}, {}, hosts, [], [],
+                   [[0.0]] * (6 * len(users)), [[0.0]] * len(users), ranks, engine,
+                   datetime.datetime(2026, 1, 1), datetime.datetime(2026, 1, 1, 2), [], list(policylist),
+                   host_names=host_names, host_conflicts=conflicts, tohours=2)
+
+
+def _events(rows):
+    cols = ["eventid", "ipaddress", "username", "logintype", "status", "authname", "servicename",
+            "ticketencryptiontype", "substatus", "subject"]
+    df = pd.DataFrame(rows, columns=cols)
+    df["count"] = 1
+    return df
+
+
+def test_host_flags_follow_the_ip_into_the_merged_host_node():
+    engine = lt.new_detection_engine()
+    engine._flag_host("192.0.2.10", "Kerberoasting", "2026-01-01 10:00:00")
+    session = _FakeSession()
+    _write(session, engine, _events([[4624, "ws01", "ana@", 3, "-", "NTLM", "-", "-", "-", "-"]]),
+           {"192.0.2.10": "ws01", "192.0.2.11": "ws01"})
+    rows = [p["rows"] for q, p in session.calls if q == lt.statement_ip_batch][0]
+    assert rows[0]["IP"] == "ws01"
+    assert rows[0]["status"].startswith("Kerberoasting(")
+    assert rows[0]["hostname"] == "192.0.2.10,192.0.2.11"
+
+
+def test_reused_ip_node_lists_every_name():
+    session = _FakeSession()
+    _write(session, lt.new_detection_engine(), _events([[4624, "192.0.2.5", "ana@", 3, "-", "NTLM", "-", "-", "-", "-"]]),
+           {}, host_names={"192.0.2.5": {"ws01", "ws02"}}, conflicts={"192.0.2.5"})
+    rows = [p["rows"] for q, p in session.calls if q == lt.statement_ip_batch][0]
+    assert rows[0]["hostname"] == "ws01,ws02"
+
+
+def test_policy_change_linked_without_logon():
+    session = _FakeSession()
+    policies = [["2026-01-01 10:00:00", "eva@", "%%8274", "{guid}", 1767261600, "eva"],
+                ["2026-01-01 11:00:00", "-", "%%8274", "{guid}", 1767265200, "DC01$"]]
+    _write(session, lt.new_detection_engine(), _events([[4624, "192.0.2.1", "ana@", 3, "-", "NTLM", "-", "-", "-", "-"]]),
+           {}, policylist=policies)
+    nodes = [p for q, p in session.calls if q == lt.statement_pl]
+    assert [n["user"] for n in nodes] == ["eva", "DC01$"]
+    links = [p for q, p in session.calls if q == lt.statement_pr_merge]
+    assert [l["user"] for l in links] == ["eva"]
+    assert links[0]["zeros"] == "0.0,0.0,0.0"
+
+
+# --- Account and group changes ---------------------------------------------------------
+
+def test_group_changes_are_all_kept_and_member_named():
+    add, rem, names = {}, {}, {}
+    t = datetime.datetime(2026, 1, 1, 10)
+    base = {"MemberSid": "S-1-5-21-1-2-3-1100", "MemberName": "CN=Silva\\, Ana,OU=Users,DC=exemplo,DC=pt"}
+    lt.record_group_change(4728, dict(base, TargetUserName="Backup Operators"), t, add, rem, names)
+    lt.record_group_change(4728, dict(base, TargetUserName="Domain Admins"), t, add, rem, names)
+    lt.record_group_change(4728, dict(base, TargetUserName="Domain Admins"), t, add, rem, names)  # same event twice
+    assert add["S-1-5-21-1-2-3-1100"].count("AddGroup") == 2
+    assert "Backup Operators" in add["S-1-5-21-1-2-3-1100"] and "Domain Admins" in add["S-1-5-21-1-2-3-1100"]
+    assert "S-1-5-21-1-2-3-1100" not in names   # a comma is not a valid account character -> not named
+    lt.record_group_change(4729, {"MemberSid": "S-1-5-21-1-2-3-1101", "MemberName": "CN=eva,OU=Users,DC=exemplo,DC=pt",
+                                  "TargetUserName": "Domain Admins"}, t, add, rem, names)
+    assert names["S-1-5-21-1-2-3-1101"] == "eva@"
+    assert rem["S-1-5-21-1-2-3-1101"].startswith("RemoveGroup: Domain Admins(")
+
+
+def test_accounts_without_logon_get_a_node():
+    sids = {"ana@": "S-1-5-21-1-2-3-1001"}
+    extra = lt.account_only_users(["ana@"], {"backdoor@": "2026-01-01 10:00:00", "-": "x"}, {"old@": "2026-01-02 10:00:00"},
+                                  {"S-1-5-21-1-2-3-1001": "AddGroup: Domain Admins(...) ",
+                                   "S-1-5-21-1-2-3-1200": "AddGroup: Domain Admins(...) "},
+                                  {}, sids, {"S-1-5-21-1-2-3-1200": "svc_new@"})
+    assert extra == ["backdoor@", "old@", "svc_new@"]
+    assert sids["svc_new@"] == "S-1-5-21-1-2-3-1200"

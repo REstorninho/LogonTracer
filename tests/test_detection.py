@@ -158,7 +158,7 @@ def test_password_spray_from_one_source():
 def test_kerberos_preauth_spray_4771():
     e = engine(spray_threshold=3)
     for i in range(3):
-        e.process(4771, at(i), {"TargetUserName": "user%d" % i, "FailureCode": "0x18",
+        e.process(4771, at(i), {"TargetUserName": "user%d" % i, "Status": "0x18",  # real 4771 field name
                                 "IpAddress": "::ffff:192.0.2.31"})
     assert "PasswordSpray" in e.host_flags["192.0.2.31"]
 

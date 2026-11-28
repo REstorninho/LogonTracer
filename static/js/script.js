@@ -29,6 +29,28 @@ function escapeCypher(str) {
     .replace(/'/g, "\\'");
 }
 
+/*
+graphNodeId
+Cytoscape element id of a Neo4j node (identity is a 64-bit neo4j Integer).
+*/
+function graphNodeId(identity) {
+  return "n" + identity.toString();
+}
+
+/*
+edgeMergeKey
+Event relationships of the same user-host pair are drawn as one edge (counts summed across dates)
+when these properties match. SubStatus separates wrong password from unknown user (spraying vs
+enumeration); for 4648 the target server and the account that used the credentials matter.
+*/
+function edgeMergeKey(props) {
+  var key = [props.id, props.logintype, props.status, props.authname, props.substatus || "-"];
+  if (parseInt(props.id) == 4648) {
+    key.push(props.servicename || "-", props.subject || "-");
+  }
+  return key.join("|");
+}
+
 function buildGraph(graph, path, root) {
   var objidList = []
   var darkSwitch = document.getElementById("darkSwitch").checked;
@@ -76,13 +98,20 @@ function buildGraph(graph, path, root) {
   }
 
   for (idx in path) {
-    if (Object.keys(path[idx]).length == 3) {
-      objid = parseInt(path[idx].identity.low) + 100;
+    // OPTIONAL MATCH returns null for a user without relationships in the range
+    if (!path[idx]) {
+      continue;
+    }
+    // Nodes and relationships have separate id sequences in Neo4j: "+100" / "+1000" offsets made
+    // node N and relationship N-900 share an element id, and one of them disappeared from the view.
+    var isNode = (path[idx].labels !== undefined);
+    if (isNode) {
+      objid = graphNodeId(path[idx].identity);
     } else {
-      objid = parseInt(path[idx].identity.low) + 1000;
+      objid = "r" + path[idx].identity.toString();
     }
     // Node
-    if (Object.keys(path[idx]).length == 3) {
+    if (isNode) {
       var ndupflg = false;
       for (nidx in graph.nodes) {
         if (graph.nodes[nidx].data.objid == objid) {
@@ -95,6 +124,7 @@ function buildGraph(graph, path, root) {
       nprivilege = "";
       nsub = "";
       ncategory = "";
+      nuser = "";
       var rmode = document.getElementById("rankMode").checked;
       if (rmode) {
         nwidth = path[idx].properties.rank * 80 + 20
@@ -186,36 +216,48 @@ function buildGraph(graph, path, root) {
           "nhostname": path[idx].properties.hostname,
           "nrank": path[idx].properties.rank,
           "nsub": nsub,
-          "ncategory": ncategory
+          "ncategory": ncategory,
+          "nuser": nuser
         }
       });
     } else {
-      // Relationship
-      if (objidList.indexOf(objid) >= 0) {
+      // Relationship. Each record is passed in a separate call and every relationship comes back in
+      // both orientations, so the "already drawn" check must span calls (kept on the graph object);
+      // otherwise the second orientation would add its count again to the merged edge.
+      if (!graph.relIds) {
+        // non-enumerable: the graph object is handed to Cytoscape as {nodes, edges}
+        Object.defineProperty(graph, "relIds", { value: {}, enumerable: false, writable: true });
+      }
+      if (objidList.indexOf(objid) >= 0 || graph.relIds[objid]) {
         continue;
       } else {
         objidList.push(objid)
+        graph.relIds[objid] = true;
       }
+
+      // Source/target come from the relationship itself. The queries match (user)-[event]-(ip)
+      // without direction, so each relationship is returned in both orientations; taking them from
+      // the position in the path split the same user-host pair into two edges with partial counts.
+      var sourceid = graphNodeId(path[idx].start);
+      var targetid = graphNodeId(path[idx].end);
 
       if (path[idx].type == "Event") {
         var label_count = document.getElementById("label-count").checked;
         var label_type = document.getElementById("label-type").checked;
         var label_authname = document.getElementById("label-authname").checked;
-        var sourceid = parseInt(path[parseInt(idx) - 1].identity.low) + 100
-        var targetid = parseInt(path[parseInt(idx) + 1].identity.low) + 100
+        var props = path[idx].properties;
+        var mergeKey = edgeMergeKey(props);
 
         var filterdArray = $.grep(graph.edges,
           function(elem, index, array) {
             return (!(elem.data.source == sourceid && elem.data.target == targetid && elem.data.label == path[idx].type &&
-              elem.data.eid == path[idx].properties.id && elem.data.logontype == path[idx].properties.logintype &&
-              elem.data.status == path[idx].properties.status && elem.data.authname == path[idx].properties.authname));
+              elem.data.mergekey == mergeKey));
           }
         );
         var matchArray = $.grep(graph.edges,
           function(elem, index, array) {
             return (elem.data.source == sourceid && elem.data.target == targetid && elem.data.label == path[idx].type &&
-              elem.data.eid == path[idx].properties.id && elem.data.logontype == path[idx].properties.logintype &&
-              elem.data.status == path[idx].properties.status && elem.data.authname == path[idx].properties.authname);
+              elem.data.mergekey == mergeKey);
           }
         );
         var ecount = parseInt(path[idx].properties.count)
@@ -248,6 +290,10 @@ function buildGraph(graph, path, root) {
             "logontype": String(path[idx].properties.logintype),
             "status": path[idx].properties.status,
             "authname": path[idx].properties.authname,
+            "substatus": props.substatus || "-",
+            "servicename": props.servicename || "-",
+            "subject": props.subject || "-",
+            "mergekey": mergeKey,
             "edge_color": edge_color,
             "ecolor": ecolor
           }
@@ -256,8 +302,8 @@ function buildGraph(graph, path, root) {
         graph.edges.push({
           "data": {
             "id": objid,
-            "source": parseInt(path[parseInt(idx) - 1].identity.low) + 100,
-            "target": parseInt(path[parseInt(idx) + 1].identity.low) + 100,
+            "source": sourceid,
+            "target": targetid,
             "objid": objid,
             "label": path[idx].type,
             "distance": 5,
@@ -391,6 +437,7 @@ function qtipNode(ndata) {
     qtext += 'Date: ' + label;
     qtext += '<br>Category: ' + escapeHtml(ndata._private.data["ncategory"]);
     qtext += '<br>Subcategory: ' + escapeHtml(ndata._private.data["nsub"]);
+    qtext += '<br>Changed by: ' + escapeHtml(ndata._private.data["nuser"] || "-");
   }
   if (ndata._private.data["ntype"] != "Policy") {
     qtext += '<br><button type="button" class="btn btn-primary btn-xs" data-search-label="' + label + '" data-search-type="' + ntype + '" onclick="createRankQuery(this.dataset.searchLabel, this.dataset.searchType)">search</button>';
@@ -420,10 +467,24 @@ function qtipEdge(ndata) {
     if (ndata._private.data["eid"] == 4776) {
       qtext = "<b>NTLM Authentication</b><br>";
     }
-    qtext += "Count: " + ndata._private.data["count"];
-    qtext += "<br>Logon Type: " + ndata._private.data["logontype"];
-    qtext += "<br>AuthName: " + ndata._private.data["authname"];
-    qtext += "<br>Status: " + ndata._private.data["status"];
+    if (ndata._private.data["eid"] == 4771) {
+      qtext = "<b>Kerberos pre-authentication failed</b><br>";
+    }
+    if (ndata._private.data["eid"] == 4648) {
+      qtext = "<b>Logon with explicit credentials</b><br>";
+    }
+    // values come from the imported logs: escape them
+    qtext += "Count: " + escapeHtml(ndata._private.data["count"]);
+    qtext += "<br>Logon Type: " + escapeHtml(ndata._private.data["logontype"]);
+    qtext += "<br>AuthName: " + escapeHtml(ndata._private.data["authname"]);
+    qtext += "<br>Status: " + escapeHtml(ndata._private.data["status"]);
+    if (ndata._private.data["substatus"] && ndata._private.data["substatus"] != "-") {
+      qtext += "<br>SubStatus: " + escapeHtml(ndata._private.data["substatus"]);
+    }
+    if (ndata._private.data["eid"] == 4648) {
+      qtext += "<br>Target server: " + escapeHtml(ndata._private.data["servicename"]);
+      qtext += "<br>Used by: " + escapeHtml(ndata._private.data["subject"]);
+    }
   } else if (ndata._private.data["label"] == "Group") {
     qtext = "Domain group";
   } else {
@@ -517,7 +578,7 @@ This function execute neo4j query and show users who attempted to exploit MS14-0
 */
 function create14068Query() {
   var dateStr = getDateRange();
-  var queryStr = 'MATCH (user)-[event:Event]-(ip) WHERE event.status =~ ".*0F" AND event.id = 4769 ' + dateStr + ' RETURN user, event, ip';
+  var queryStr = 'MATCH (user)-[event:Event]-(ip) WHERE toLower(event.status) =~ "0x0*f" AND event.id = 4769 ' + dateStr + ' RETURN user, event, ip';
   //console.log(queryStr);
   executeQuery(queryStr, "noRoot");
 }
@@ -528,7 +589,10 @@ This function execute neo4j query and show users who failed to logon in specific
 */
 function createFailQuery() {
   var dateStr = getDateRange();
-  var queryStr = 'MATCH (user)-[event:Event]-(ip) WHERE event.id = 4625 ' + dateStr + ' RETURN user, event, ip';
+  // 4625 plus Kerberos pre-auth failures (4771) and failed TGT / NTLM validation (4768/4776 with a
+  // non-zero status): password spraying over Kerberos or NTLM does not produce 4625 on the DC.
+  var queryStr = 'MATCH (user)-[event:Event]-(ip) WHERE (event.id = 4625 OR event.id = 4771 OR ' +
+    '(event.id IN [4768, 4776] AND NOT event.status IN ["0x0", "-"])) ' + dateStr + ' RETURN user, event, ip';
   //console.log(queryStr);
   executeQuery(queryStr, "noRoot");
 }
@@ -550,7 +614,12 @@ This function execute neo4j query and show users who had be created or deleted i
 */
 function adddelUsersQuery() {
   var dateStr = getDateRange();
-  var queryStr = 'MATCH (user)-[event:Event]-(ip) WHERE (user.status =~ "Created.*") OR (user.status =~ ".*Deleted.*") OR (user.status =~ ".*RemoveGroup.*") OR (user.status =~ ".*AddGroup.*") ' + dateStr + ' RETURN user, event, ip';
+  // The status conditions are grouped: "A OR B OR C OR D AND date" applied the time range to the
+  // last condition only. OPTIONAL MATCH keeps accounts that were created or added to a group but
+  // never logged on (T1136 / T1098), which have no Event relationship.
+  var queryStr = 'MATCH (user:Username) WHERE (user.status =~ ".*Created.*" OR user.status =~ ".*Deleted.*" OR ' +
+    'user.status =~ ".*RemoveGroup.*" OR user.status =~ ".*AddGroup.*") ' +
+    'OPTIONAL MATCH (user)-[event:Event]-(ip) WHERE ' + dateStr.slice(5) + ' RETURN user, event, ip';
   //console.log(queryStr);
   executeQuery(queryStr, "noRoot");
 }
@@ -561,7 +630,8 @@ This function execute neo4j query and show users who executed DCSync or DCShadow
 */
 function dcsQuery() {
   var dateStr = getDateRange();
-  var queryStr = 'MATCH (user)-[event:Event]-(ip) WHERE (user.status =~ ".*DCSync.*") OR (user.status =~ ".*DCShadow.*") ' + dateStr + ' RETURN user, event, ip';
+  var queryStr = 'MATCH (user:Username) WHERE (user.status =~ ".*DCSync.*" OR user.status =~ ".*DCShadow.*") ' +
+    'OPTIONAL MATCH (user)-[event:Event]-(ip) WHERE ' + dateStr.slice(5) + ' RETURN user, event, ip';
   //console.log(queryStr);
   executeQuery(queryStr, "noRoot");
 }
@@ -602,7 +672,7 @@ function createRankQuery(setStr, qType) {
     eidStr = getQueryID();
     queryStr = 'MATCH (user)-[event:Event]-(ip)  WHERE (' + whereStr + ') ' + eidStr + dateStr + ' RETURN user, event, ip';
   } else {
-    queryStr = 'MATCH (user)-[event:Group]-(ip) WHERE user.domain = "' + safeStr + '" RETURN user, event, ip'
+    queryStr = 'MATCH (user)-[event:Group]-(ip) WHERE toUpper(user.domain) = toUpper("' + safeStr + '") RETURN user, event, ip'
   }
   //console.log(queryStr);
   executeQuery(queryStr, setStr);
@@ -613,29 +683,21 @@ getQueryID
 This function generate the neo4j query strings to filter Windows Event ID and ID count.
 */
 function getQueryID() {
-  var id4624Ch = document.getElementById("id4624").checked;
-  var id4625Ch = document.getElementById("id4625").checked;
-  var id4768Ch = document.getElementById("id4768").checked;
-  var id4769Ch = document.getElementById("id4769").checked;
-  var id4776Ch = document.getElementById("id4776").checked;
+  // 4771 and 4648 are graph relationships since they are needed for hunting (Kerberos spraying,
+  // explicit-credential lateral movement). A checkbox missing from a page counts as checked.
+  var ids = [4624, 4625, 4768, 4769, 4776, 4771, 4648];
   var countInt = parseInt(document.getElementById("count-input").value, 10) || 0;
-  var eidStr = "AND ("
-  if (id4624Ch) {
-    eidStr = eidStr + "event.id = 4624 OR ";
+  var selected = [];
+  for (var i = 0; i < ids.length; i++) {
+    var box = document.getElementById("id" + ids[i]);
+    if (!box || box.checked) {
+      selected.push("event.id = " + ids[i]);
+    }
   }
-  if (id4625Ch) {
-    eidStr = eidStr + "event.id = 4625 OR ";
+  if (!selected.length) {
+    selected.push("false");
   }
-  if (id4768Ch) {
-    eidStr = eidStr + "event.id = 4768 OR ";
-  }
-  if (id4769Ch) {
-    eidStr = eidStr + "event.id = 4769 OR ";
-  }
-  if (id4776Ch) {
-    eidStr = eidStr + "event.id = 4776 OR ";
-  }
-  eidStr = eidStr.slice(0, -4) + ")";
+  var eidStr = "AND (" + selected.join(" OR ") + ")";
   eidStr = eidStr + " AND event.count > " + countInt;
 
   return eidStr;
@@ -646,8 +708,8 @@ getDateRange
 This function generates a neo4j query strings to filter events in specific time period.
 */
 function getDateRange() {
-  var fromDate = new Date(document.getElementById("from-date").value).getTime() / 1000;
-  var toDate = new Date(document.getElementById("to-date").value).getTime() / 1000;
+  var fromDate = wallClockEpoch(document.getElementById("from-date").value);
+  var toDate = wallClockEpoch(document.getElementById("to-date").value);
   var dateStr = " AND (event.date >= " + fromDate + " AND event.date <= " + toDate + ")";
 
   return dateStr;
@@ -663,25 +725,15 @@ function createQuery() {
   var safeStr = escapeCypher(setStr);
   var dateStr = getDateRange();
 
-  if (selectVal == "Username") {
-    whereStr = 'user.user CONTAINS "' + safeStr + '" ';
-  } else if (selectVal == "IPAddress") {
-    whereStr = 'ip.hostname CONTAINS "' + safeStr + '" ';
-  } else {
-    whereStr = 'ip.IP CONTAINS "' + safeStr + '" ';
-  }
+  whereStr = searchCondition(selectVal, safeStr);
 
-  for (i = 1; i <= currentNumber; i++) {
-    if (document.getElementById("query-input" + i).value) {
-      ruleStr = document.getElementById("InputRule" + i).value;
-      var safeInputI = escapeCypher(document.getElementById("query-input" + i).value);
-      if (document.getElementById("InputSelect" + i).value == "Username") {
-        whereStr += ruleStr + ' user.user CONTAINS "' + safeInputI + '" ';
-      } else if (document.getElementById("InputSelect" + i).value == "IPAddress") {
-        whereStr += ruleStr + ' ip.IP CONTAINS "' + safeInputI + '" ';
-      } else {
-        whereStr += ruleStr + ' ip.hostname CONTAINS "' + safeInputI + '" ';
-      }
+  for (i = 1; i <= Math.min(currentNumber, 10); i++) {
+    var inputI = document.getElementById("query-input" + i);
+    if (inputI && inputI.value) {
+      // only OR / AND are accepted from the select
+      ruleStr = (document.getElementById("InputRule" + i).value == "AND") ? "AND" : "OR";
+      var safeInputI = escapeCypher(inputI.value);
+      whereStr += ruleStr + ' ' + searchCondition(document.getElementById("InputSelect" + i).value, safeInputI);
     }
   }
 
@@ -689,6 +741,20 @@ function createQuery() {
   queryStr = 'MATCH (user)-[event:Event]-(ip)  WHERE (' + whereStr + ') ' + eidStr + dateStr + ' RETURN user, event, ip';
   //console.log(queryStr);
   executeQuery(queryStr, setStr);
+}
+
+/*
+searchCondition
+Cypher condition for one search row. A host node merged from an IP keeps the workstation name in IP
+and its address(es) in hostname; an IP-only node has the address in both, and a reused IP lists its
+names in hostname. Searching both properties finds a host by name or by address in every case
+(the first row and the additional rows used opposite properties).
+*/
+function searchCondition(selectVal, safeStr) {
+  if (selectVal == "Username") {
+    return 'user.user CONTAINS "' + safeStr + '" ';
+  }
+  return '(ip.IP CONTAINS "' + safeStr + '" OR ip.hostname CONTAINS "' + safeStr + '") ';
 }
 
 /*
@@ -701,7 +767,9 @@ function searchPath() {
   var dateStr = getDateRange();
   dateStr = dateStr.slice(5);
 
-  queryStr = 'MATCH (from:Username { user:"' + safeStr + '" }), (to:Username { rights:"system"}), p = shortestPath((from)-[:Event*]-(to)) \
+  // from <> to: shortestPath() fails when the searched user is itself a system user
+  queryStr = 'MATCH (from:Username { user:"' + safeStr + '" }), (to:Username { rights:"system"}) WHERE from <> to \
+              MATCH p = shortestPath((from)-[:Event*]-(to)) \
               WITH p \
               MATCH (user:Username) WHERE user IN nodes(p) \
               MATCH (ip:IPAddress) WHERE ip IN nodes(p) \
@@ -809,9 +877,10 @@ function diffQuery() {
   };
 
   root = "noRoot"
-  var date1st = new Date(document.getElementById("from-day").value).getTime() / 1000;
+  var date1st = wallClockEpoch(document.getElementById("from-day").value);
 
-  queryStr1st = 'MATCH (user)-[event:Event]-(ip)  WHERE event.date >= ' + date1st + ' AND event.date <= ' + (date1st + 86400) + ' RETURN user, event, ip';
+  // "<" end: with "<=" the next day's 00:00 hour was counted in both days
+  queryStr1st = 'MATCH (user)-[event:Event]-(ip)  WHERE event.date >= ' + date1st + ' AND event.date < ' + (date1st + 86400) + ' RETURN user, event, ip';
 
   var session = driver.session({database: caseName});
   session.run(queryStr1st)
@@ -842,9 +911,9 @@ function diffNext(graph1) {
   };
 
   root = "noRoot"
-  var date2nd = new Date(document.getElementById("to-day").value).getTime() / 1000;
+  var date2nd = wallClockEpoch(document.getElementById("to-day").value);
 
-  queryStr2nd = 'MATCH (user)-[event:Event]-(ip)  WHERE event.date >= ' + date2nd + ' AND event.date <= ' + (date2nd + 86400) + ' RETURN user, event, ip';
+  queryStr2nd = 'MATCH (user)-[event:Event]-(ip)  WHERE event.date >= ' + date2nd + ' AND event.date < ' + (date2nd + 86400) + ' RETURN user, event, ip';
 
   var loading = document.getElementById('loading');
   loading.classList.remove('loaded');
@@ -879,21 +948,42 @@ function diffNext(graph1) {
     });
 }
 
+/*
+getArrayDiff
+Edges present on only one of the two days. An edge is the same connection when source, target,
+relationship type and event ID match. findIndex() was given the target test as its "thisArg", so only
+the source was compared: a new connection from a host that had any connection the other day was hidden.
+*/
+function edgeDiffKey(edge) {
+  return [edge.data.source, edge.data.target, edge.data.label, edge.data.eid].join("|");
+}
+
 function getArrayDiff(arr1, arr2) {
-  let arr = arr1.edges.concat(arr2.edges);
-  return arr.filter((v, i)=> {
-    return !(arr1.edges.findIndex(obj => obj.data.source === v.data.source, obj => obj.data.target === v.data.target) >= 0 &&
-             arr2.edges.findIndex(obj => obj.data.source === v.data.source, obj => obj.data.target === v.data.target) >= 0);
+  var keys1 = {};
+  var keys2 = {};
+  arr1.edges.forEach(function(e) { keys1[edgeDiffKey(e)] = true; });
+  arr2.edges.forEach(function(e) { keys2[edgeDiffKey(e)] = true; });
+  return arr1.edges.concat(arr2.edges).filter(function(e) {
+    var key = edgeDiffKey(e);
+    return !(keys1[key] && keys2[key]);
   });
 }
 
+/*
+nodeConcat
+Nodes referenced by the diff edges, once each (a node present on both days was added twice, and
+Cytoscape rejects duplicate element ids).
+*/
 function nodeConcat(arr1, arr2) {
-  let arr = arr1.nodes.concat(arr2.nodes);
-  return arr.filter((v, i)=> {
-    //console.log(arr2.edges)
-    //console.log(arr)
-    return (arr2.edges.findIndex(obj => obj.data.source === v.data.id) >= 0 ||
-            arr2.edges.findIndex(obj => obj.data.target === v.data.id) >= 0);
+  var used = {};
+  arr2.edges.forEach(function(e) { used[e.data.source] = true; used[e.data.target] = true; });
+  var seen = {};
+  return arr1.nodes.concat(arr2.nodes).filter(function(n) {
+    if (!used[n.data.id] || seen[n.data.id]) {
+      return false;
+    }
+    seen[n.data.id] = true;
+    return true;
   });
 }
 
@@ -978,6 +1068,19 @@ function pagerankQuery(queryStr, dataType, currentPage) {
     });
 }
 
+/*
+csvCell
+One CSV field: quoted, and prefixed with ' when it starts with a formula character, since the
+values come from the imported logs and the file is usually opened in a spreadsheet.
+*/
+function csvCell(value) {
+  var v = (value === null || value === undefined) ? "" : String(value);
+  if (/^[=+\-@\t\r]/.test(v)) {
+    v = "'" + v;
+  }
+  return '"' + v.replace(/"/g, '""') + '"';
+}
+
 function exportCSV() {
   var queryStr = 'MATCH (user:Username)-[event:Event]-(ip:IPAddress) RETURN user, ip, event';
   var events = new Array();
@@ -989,23 +1092,19 @@ function exportCSV() {
         eventData = record.get("event");
         userData = record.get("user");
         ipData = record.get("ip");
-        events.push([userData.properties.user, ipData.properties.IP,
-          eventData.properties.id, eventData.properties.logintype,
-          eventData.properties.status, eventData.properties.count,
-          eventData.properties.authname
+        // date (hour of the event, wall clock of the -z time zone) and the hunting fields were missing
+        var p = eventData.properties;
+        var date = (p.date !== undefined && p.date !== null) ?
+          new Date(Number(p.date) * 1000).toISOString().slice(0, 19).replace("T", " ") : "";
+        events.push([date, userData.properties.user, ipData.properties.IP, ipData.properties.hostname,
+          p.id, p.logintype, p.status, p.substatus, p.count, p.authname, p.servicename, p.subject
         ]);
       },
       onCompleted: function() {
         session.close();
-        var rowData = "username,host,id,logontype,status,count,authname\r\n";
+        var rowData = "date,username,host,host_addresses,id,logontype,status,substatus,count,authname,servicename,subject\r\n";
         for (i = 0; i < events.length; i++) {
-          rowData += events[i][0] + ",";
-          rowData += events[i][1] + ",";
-          rowData += events[i][2] + ",";
-          rowData += events[i][3] + ",";
-          rowData += events[i][4] + ",";
-          rowData += events[i][5] + ",";
-          rowData += events[i][6] + "\r\n";
+          rowData += events[i].map(csvCell).join(",") + "\r\n";
         }
         var downLoadLink = document.createElement("a");
         downLoadLink.download = "image.csv";
@@ -1061,16 +1160,16 @@ function downloadCSV(csvType) {
       onCompleted: function() {
         session.close();
 
-        var startDate = new Date(starttime);
-        var rangeHours = Math.floor((Date.parse(endtime) - Date.parse(starttime)) / (1000 * 60 * 60)) + 1;
+        var startDate = parseWallClock(starttime);
+        var rangeHours = Math.floor((parseWallClock(endtime).getTime() - parseWallClock(starttime).getTime()) / (1000 * 60 * 60)) + 1;
         var rawDate = "username,";
         if (csvType == "detail") {
           rawDate += "id,";
         }
         var countData = "";
         for (i = 0; i < rangeHours; i++) {
-          rawDate += startDate.toISOString() + ",";
-          startDate.setHours(startDate.getHours() + 1);
+          rawDate += startDate.toISOString().slice(0, 19) + ",";
+          startDate.setUTCHours(startDate.getUTCHours() + 1);
         }
 
         if (csvType == "summary") {
@@ -1158,13 +1257,13 @@ function createTimeline(queryStr, tableType) {
       },
       onCompleted: function() {
         session.close();
-        var startDate = new Date(starttime);
-        var rangeHours = Math.floor((Date.parse(endtime) - Date.parse(starttime)) / (1000 * 60 * 60)) + 1;
-        var thisyear = startDate.getFullYear();
-        var thismonth = startDate.getMonth();
-        var thisday = startDate.getDate();
-        var thishour = startDate.getHours();
-        var thisdow = startDate.getDay();
+        var startDate = parseWallClock(starttime);
+        var rangeHours = Math.floor((parseWallClock(endtime).getTime() - parseWallClock(starttime).getTime()) / (1000 * 60 * 60)) + 1;
+        var thisyear = startDate.getUTCFullYear();
+        var thismonth = startDate.getUTCMonth();
+        var thisday = startDate.getUTCDate();
+        var thishour = startDate.getUTCHours();
+        var thisdow = startDate.getUTCDay();
         var nextyear = null;
         var nrangeHours = 0;
         var weekd = 0;
@@ -1175,37 +1274,37 @@ function createTimeline(queryStr, tableType) {
         var high_color = "bgcolorhigh"
 
         for (i = 1; i <= rangeHours; i++) {
-          startDate.setHours(startDate.getHours() + 1);
-          if (startDate.getFullYear() != thisyear) {
+          startDate.setUTCHours(startDate.getUTCHours() + 1);
+          if (startDate.getUTCFullYear() != thisyear) {
             html += '<th colspan="' + (i - nrangeHours) + '">' + thisyear + '</th>';
-            thisyear = startDate.getFullYear();
+            thisyear = startDate.getUTCFullYear();
             nrangeHours = i;
           }
         }
         html += '<th colspan="' + (rangeHours - nrangeHours) + '">' + thisyear + '</th></tr><tr>';
 
         nrangeHours = 0;
-        startDate = new Date(starttime);
+        startDate = parseWallClock(starttime);
         for (i = 1; i <= rangeHours; i++) {
-          startDate.setHours(startDate.getHours() + 1);
-          if (startDate.getMonth() != thismonth) {
+          startDate.setUTCHours(startDate.getUTCHours() + 1);
+          if (startDate.getUTCMonth() != thismonth) {
             html += '<th colspan="' + (i - nrangeHours) + '">' + (thismonth + 1) + '</th>';
-            thismonth = startDate.getMonth();
+            thismonth = startDate.getUTCMonth();
             nrangeHours = i;
           }
         }
         html += '<th colspan="' + (rangeHours - nrangeHours) + '">' + (thismonth + 1) + '</th></tr><tr>';
 
         nrangeHours = 0;
-        startDate = new Date(starttime);
+        startDate = parseWallClock(starttime);
         for (i = 1; i < rangeHours; i++) {
-          startDate.setHours(startDate.getHours() + 1);
-          if (startDate.getDate() != thisday) {
+          startDate.setUTCHours(startDate.getUTCHours() + 1);
+          if (startDate.getUTCDate() != thisday) {
             html += '<th class="' + bgcolorTbl[thisdow + weekd] + '" colspan="' + (i - nrangeHours) + '">' + thisday + '(' + weekTbl[thisdow + weekd] + ')</th>';
             if (thisdow + weekd >= 6) {
               thisdow = 0 - (weekd + 1);
             }
-            thisday = startDate.getDate();
+            thisday = startDate.getUTCDate();
             nrangeHours = i;
             weekd += 1;
           }
@@ -1332,11 +1431,11 @@ function createTimelineGraph(queryStr) {
       onCompleted: function() {
         session.close();
         var canvasArray = addCanvas(users);
-        var startDate = new Date(starttime);
-        var rangeHours = Math.floor((Date.parse(endtime) - Date.parse(starttime)) / (1000 * 60 * 60)) + 1;
+        var startDate = parseWallClock(starttime);
+        var rangeHours = Math.floor((parseWallClock(endtime).getTime() - parseWallClock(starttime).getTime()) / (1000 * 60 * 60)) + 1;
         for (i = 1; i <= rangeHours; i++) {
-          dates.push(formatDate(startDate))
-          startDate.setHours(startDate.getHours() + 1);
+          dates.push(formatDateUTC(startDate))
+          startDate.setUTCHours(startDate.getUTCHours() + 1);
         }
 
         for (i = 0; i < users.length; i++) {
@@ -1522,15 +1621,16 @@ function searchTimeline() {
   var setStr = document.getElementById("query-input").value;
 
   if (selectVal == "Username") {
-    whereStr = 'user.user CONTAINS "' + setStr + '" ';
+    whereStr = 'user.user CONTAINS "' + escapeCypher(setStr) + '" ';
   } else {
     searchError();
+    return;
   }
 
-  for (i = 1; i <= currentNumber; i++) {
-    if (document.getElementById("query-input" + i).value) {
+  for (i = 1; i <= Math.min(currentNumber, 10); i++) {
+    if (document.getElementById("query-input" + i) && document.getElementById("query-input" + i).value) {
       if (document.getElementById("InputSelect" + i).value == "Username") {
-        whereStr += 'or user.user CONTAINS "' + document.getElementById("query-input" + i).value + '" ';
+        whereStr += 'or user.user CONTAINS "' + escapeCypher(document.getElementById("query-input" + i).value) + '" ';
       } else {
         searchError();
       }
@@ -1546,7 +1646,7 @@ function searchTimeline() {
 }
 
 function clickTimeline(setStr) {
-  whereStr = 'user.user CONTAINS "' + setStr + '" ';
+  whereStr = 'user.user CONTAINS "' + escapeCypher(setStr) + '" ';
 
   var queryStr = 'MATCH (date:Date) MATCH (user:Username) WHERE (' + whereStr + ') RETURN date, user';
   var gtype = document.getElementById("timelineTypes").checked;
@@ -1960,6 +2060,31 @@ function loaddate() {
       }
     });
 }
+
+/*
+parseWallClock
+Parse a "YYYY-MM-DD[ HH:MM:SS]" wall-clock value (in the time zone chosen with -z at import) as UTC.
+The backend stores event.date with calendar.timegm on the same wall-clock value, so filters and the
+timeline do not depend on the browser's or the server's time zone, nor shift on DST days.
+*/
+function parseWallClock(value) {
+  if (!value) {
+    return new Date(NaN);
+  }
+  var v = String(value).trim().replace(" ", "T");
+  if (v.length == 10) {
+    v += "T00:00:00";
+  }
+  return new Date(v + "Z");
+}
+
+function wallClockEpoch(value) {
+  return parseWallClock(value).getTime() / 1000;
+}
+
+var formatDateUTC = function(date) {
+  return date.toISOString().slice(0, 13).replace("T", " ") + ":00:00";
+};
 
 var formatDate = function(date) {
   format = "YYYY-MM-DD hh:00:00";
