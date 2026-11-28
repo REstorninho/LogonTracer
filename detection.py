@@ -18,7 +18,8 @@ make them miss a burst, never invent one.
 """
 
 import re
-from collections import defaultdict, deque
+import bisect
+from collections import defaultdict
 
 # --- Reference values ---------------------------------------------------------
 
@@ -100,6 +101,59 @@ def _parse_int(value):
         return None
 
 
+class _TimeWindow:
+    """
+    Time-ordered events of one key (user or source) for sliding-window rules.
+
+    Events are kept sorted by timestamp, so the result does not depend on the order in which
+    they arrive. The previous deque assumed chronological input: an older event arriving after
+    newer ones (several EVTX files out of order, --add with an older log) was compared against
+    the wrong window, which caused false positives and missed expiry.
+    """
+    __slots__ = ("times", "items", "newest")
+
+    def __init__(self):
+        self.times = []
+        self.items = []
+        self.newest = None
+
+    def add(self, ts, item, window):
+        """Insert an event; returns True when it is older than the newest event by more than `window`."""
+        late = self.newest is not None and ts < self.newest - window
+        pos = bisect.bisect_right(self.times, ts)
+        self.times.insert(pos, ts)
+        self.items.insert(pos, item)
+        if self.newest is None or ts > self.newest:
+            self.newest = ts
+        # Keep two windows of history so late events still find their neighbours; older entries
+        # can no longer be in the same window as any future in-order event.
+        cut = bisect.bisect_left(self.times, self.newest - 2 * window)
+        if cut:
+            del self.times[:cut]
+            del self.items[:cut]
+        return late
+
+    def _count(self, lo, hi, distinct):
+        i = bisect.bisect_left(self.times, lo)
+        j = bisect.bisect_right(self.times, hi)
+        if distinct:
+            return len(set(self.items[i:j]))
+        return j - i
+
+    def peak(self, ts, window, distinct=True):
+        """
+        Highest number of (distinct) items in any window [t - window, t] that contains `ts`,
+        where t is `ts` or a later event within `window`. For chronological input this is exactly
+        the window ending at `ts` (same result as the previous deque).
+        """
+        best = self._count(ts - window, ts, distinct)
+        start = bisect.bisect_right(self.times, ts)
+        end = bisect.bisect_right(self.times, ts + window)
+        for k in range(start, end):
+            best = max(best, self._count(self.times[k] - window, self.times[k], distinct))
+        return best
+
+
 class DetectionEngine:
     def __init__(self, normalize_user, config=None, logger=None):
         """
@@ -117,11 +171,14 @@ class DetectionEngine:
         self.host_flags = defaultdict(dict)
 
         # sliding-window state
-        self._kerb = defaultdict(deque)     # user -> deque[(ts, service)]
-        self._spray = defaultdict(deque)    # source -> deque[(ts, user)]
-        self._brute = defaultdict(deque)    # user -> deque[ts]
-        self._explicit = defaultdict(deque)  # user -> deque[(ts, target)]
-        self._created = {}                   # user -> creation timestamp (4720)
+        self._kerb = defaultdict(_TimeWindow)      # user -> (ts, service)
+        self._spray = defaultdict(_TimeWindow)     # source -> (ts, user)
+        self._brute = defaultdict(_TimeWindow)     # user -> (ts, ts)
+        self._explicit = defaultdict(_TimeWindow)  # user -> (ts, target)
+        self._created = {}                         # user -> creation timestamp (4720)
+        # events that arrived older than the newest one already seen in their window
+        # (several files out of order, --add with an older log); counted and reported by the caller
+        self.late_events = 0
 
     # -- state helpers ---------------------------------------------------------
 
@@ -133,12 +190,10 @@ class DetectionEngine:
         if host and host not in ("-", "::1", "127.0.0.1") and label not in self.host_flags[host]:
             self.host_flags[host][label] = when
 
-    @staticmethod
-    def _window_push(dq, ts, item, window):
-        dq.append((ts, item))
-        while dq and ts - dq[0][0] > window:
-            dq.popleft()
-        return len({entry[1] for entry in dq})
+    def _window_push(self, win, ts, item, window, distinct=True):
+        if win.add(ts, item, window):
+            self.late_events += 1
+        return win.peak(ts, window, distinct)
 
     @staticmethod
     def _source(fields):
@@ -263,11 +318,8 @@ class DetectionEngine:
             distinct = self._window_push(self._spray[source], ts, user, self.config["spray_window"])
             if distinct >= int(self.config["spray_threshold"]):
                 self._flag_host(source, "PasswordSpray", when)
-        dq = self._brute[user]
-        dq.append((ts, ts))
-        while dq and ts - dq[0][0] > self.config["bruteforce_window"]:
-            dq.popleft()
-        if len(dq) >= int(self.config["bruteforce_threshold"]):
+        attempts = self._window_push(self._brute[user], ts, ts, self.config["bruteforce_window"], distinct=False)
+        if attempts >= int(self.config["bruteforce_threshold"]):
             self._flag_user(user, "BruteForce", when)
             self._flag_host(source, "BruteForce", when)
 

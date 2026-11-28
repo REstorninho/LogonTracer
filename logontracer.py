@@ -2941,24 +2941,23 @@ def adetection(counts, users, starttime, tohours):
     import numpy as np
     import changefinder
     
+    import pandas as pd
+
     count_array = np.zeros((5, len(users), tohours + 1))
     count_all_array = []
     result_array = []
     cfdetect = {}
-    for _, event in counts.iterrows():
-        column = int((datetime.datetime.strptime(event["dates"], "%Y-%m-%d  %H:%M:%S") - starttime).total_seconds() / 3600)
-        row = users.index(event["username"])
-        # count_array[row, column, 0] = count_array[row, column, 0] + count
-        if event["eventid"] == 4624:
-            count_array[0, row, column] = event["count"]
-        elif event["eventid"] == 4625:
-            count_array[1, row, column] = event["count"]
-        elif event["eventid"] == 4768:
-            count_array[2, row, column] = event["count"]
-        elif event["eventid"] == 4769:
-            count_array[3, row, column] = event["count"]
-        elif event["eventid"] == 4776:
-            count_array[4, row, column] = event["count"]
+    # Vectorised fill (was iterrows + users.index(), O(rows * users)). counts has one row per
+    # (hour, eventid, user), so plain assignment gives the same array as before.
+    layer_of = {4624: 0, 4625: 1, 4768: 2, 4769: 3, 4776: 4}
+    if len(counts):
+        user_row = {user: i for i, user in enumerate(users)}
+        layers = counts["eventid"].map(lambda e: layer_of.get(int(e), -1)).to_numpy()
+        keep = layers >= 0
+        hours = pd.to_datetime(counts["dates"], format="%Y-%m-%d %H:%M:%S")
+        columns = ((hours - pd.Timestamp(starttime)).dt.total_seconds() / 3600).astype("int64").to_numpy()
+        rows = counts["username"].map(user_row).to_numpy()
+        count_array[layers[keep], rows[keep].astype("int64"), columns[keep]] = counts["count"].to_numpy(dtype="float64")[keep]
 
     # count_average = count_array.mean(axis=0)
     count_sum = np.sum(count_array, axis=0)
@@ -3055,41 +3054,58 @@ def pagerank(event_set, admins, hmm, cf, ntml, flagged=None):
     return {key: (value - min_v) / spread for key, value in ranks.items()}
 
 
+HMM_SYMBOLS = {4776: 0, 4768: 1, 4769: 2, 4624: 3, 4625: 4}
+
+
+def _hmm_sequences(frame, users):
+    """
+    Per-day event sequences of each (user, host), in the order the previous day-by-day loop produced
+    them (day ascending, users in username_set order, hosts sorted), rows in frame order.
+
+    One groupby replaces filtering the whole frame for every day x user x host. All days present
+    in the frame are used: the previous loop stopped at the first day without events, so after a
+    weekend or a gap in the log the following days were never analysed.
+    """
+    if not len(frame):
+        return []
+    user_pos = {user: i for i, user in enumerate(users)}
+    grouped = frame.assign(_day=frame["date"].str.slice(0, 10)).groupby(["_day", "user", "host"], sort=False)["id"]
+    sequences = []
+    for (day, user, host), ids in grouped:
+        if user in user_pos:
+            sequences.append(((day, user_pos[user], host), user, ids.to_numpy()))
+    sequences.sort(key=lambda item: item[0])
+    return [(user, ids) for _, user, ids in sequences]
+
+
 # Calculate Hidden Markov Model
 def decodehmm(frame, users, stime):
     import numpy as np
     import joblib
-    
+
     detect_hmm = []
     model = joblib.load(FPATH + "/model/hmm.pkl")
-    while(1):
-        date = stime.strftime("%Y-%m-%d")
-        for user in users:
-            hosts = np.unique(frame[(frame["user"] == user)].host.values)
-            for host in hosts:
-                udata = []
-                for _, data in frame[(frame["date"].str.contains(date)) & (frame["user"] == user) & (frame["host"] == host)].iterrows():
-                    id = data["id"]
-                    if id == 4776:
-                        udata.append(0)
-                    elif id == 4768:
-                        udata.append(1)
-                    elif id == 4769:
-                        udata.append(2)
-                    elif id == 4624:
-                        udata.append(3)
-                    elif id == 4625:
-                        udata.append(4)
-                if len(udata) > 2:
-                    data_decode = model.predict(np.array([np.array(udata)], dtype="int").T)
-                    unique_data = np.unique(data_decode)
-                    if unique_data.shape[0] == 2:
-                        if user not in detect_hmm:
-                            detect_hmm.append(user)
 
-        stime += datetime.timedelta(days=1)
-        if frame.loc[(frame["date"].str.contains(date))].empty:
-            break
+    seq_users = []
+    lengths = []
+    symbols = []
+    for user, ids in _hmm_sequences(frame, users):
+        udata = [HMM_SYMBOLS[int(i)] for i in ids if int(i) in HMM_SYMBOLS]
+        if len(udata) > 2:
+            seq_users.append(user)
+            lengths.append(len(udata))
+            symbols.extend(udata)
+    if not lengths:
+        return detect_hmm
+
+    # One predict call for all sequences: with lengths, hmmlearn decodes each sequence on its own,
+    # the same as one call per sequence.
+    states = model.predict(np.array([symbols], dtype="int").T, lengths)
+    offset = 0
+    for user, length in zip(seq_users, lengths):
+        if np.unique(states[offset:offset + length]).shape[0] == 2 and user not in detect_hmm:
+            detect_hmm.append(user)
+        offset += length
 
     return detect_hmm
 
@@ -3099,30 +3115,19 @@ def learnhmm(frame, users, stime):
     import numpy as np
     from hmmlearn import hmm
     import joblib
-    
+
     lengths = []
-    data_array = np.array([])
+    chunks = []
     # start_probability = np.array([0.52, 0.37, 0.11])
     emission_probability = np.array([[0.09,   0.05,   0.35,   0.51],
                                      [0.0003, 0.0004, 0.0003, 0.999],
                                      [0.0003, 0.0004, 0.0003, 0.999]])
-    while(1):
-        date = stime.strftime("%Y-%m-%d")
-        for user in users:
-            hosts = np.unique(frame[(frame["user"] == user)].host.values)
-            for host in hosts:
-                udata = np.array([])
-                for _, data in frame[(frame["date"].str.contains(date)) & (frame["user"] == user) & (frame["host"] == host)].iterrows():
-                    id = data["id"]
-                    udata = np.append(udata, id)
-                # udata = udata[(udata*np.sign(abs(np.diff(np.concatenate(([0], udata)))))).nonzero()]
-                if udata.shape[0] > 2:
-                    data_array = np.append(data_array, udata)
-                    lengths.append(udata.shape[0])
-
-        stime += datetime.timedelta(days=1)
-        if frame.loc[(frame["date"].str.contains(date))].empty:
-            break
+    for _user, ids in _hmm_sequences(frame, users):
+        udata = np.asarray(ids, dtype="float64")
+        if udata.shape[0] > 2:
+            chunks.append(udata)
+            lengths.append(udata.shape[0])
+    data_array = np.concatenate(chunks) if chunks else np.array([])
 
     data_array[data_array == 4776] = 0
     data_array[data_array == 4768] = 1
@@ -3190,33 +3195,63 @@ def evtx_record_count(filename):
     return total
 
 
-def xml_records(filename):
+_RAW_EVENTID = re.compile(r"<EventID[^>]*>\s*(\d+)\s*</EventID>")
+
+
+def _raw_event_id(raw):
+    """EventID read from the raw record XML without building a tree (None if absent)."""
+    match = _RAW_EVENTID.search(raw)
+    return int(match.group(1)) if match else None
+
+
+def xml_records(filename, wanted_ids=None):
+    """
+    Yield (node, err, eventid) for every record.
+
+    With wanted_ids, records whose EventID is not in the set are yielded as (None, None, eventid)
+    without building an lxml tree: in a DC Security log most records (4634, 4663, 5156, ...) are
+    never used, and parsing them dominated the import time.
+    Records whose XML cannot be parsed are yielded as (raw, err, eventid).
+    """
     from evtx import PyEvtxParser
     from lxml import etree
-    
+
     if args.evtx:
         with open(filename, "rb") as evtx:
-            parser = PyEvtxParser(evtx)
+            # One thread: since evtx 0.15 the default (0) parses with one thread per core and record
+            # order is only guaranteed with a single thread. Detections and --todate rely on order,
+            # and the Rust side is not the bottleneck.
+            parser = PyEvtxParser(evtx, number_of_threads=1)
             for record in parser.records():
+                raw = record["data"]
+                eid = _raw_event_id(raw)
+                if wanted_ids is not None and eid is not None and eid not in wanted_ids:
+                    yield None, None, eid
+                    continue
                 try:
-                    yield to_lxml(record["data"]), None
+                    yield to_lxml(raw), None, eid
                 except etree.XMLSyntaxError as e:
-                    yield record["data"], e
+                    yield raw, e, eid
 
     if args.xmls:
-        xdata = ""
+        parts = []
         with open(filename, 'r') as fx:
             for line in fx:
-                xdata += line.replace("<?xml version=\"1.0\" encoding=\"utf-8\" standalone=\"yes\"?>", "").replace("</Events>", "").replace("<Events>", "")
-            # fixdata = xdata.replace("<?xml version=\"1.0\" encoding=\"utf-8\" standalone=\"yes\"?>", "")
-            xml_list = re.split("<Event xmlns=[\'\"]http://schemas.microsoft.com/win/2004/08/events/event[\'\"]>", xdata)
-            del xdata
-            for xml in xml_list:
-                if xml.startswith("<System>"):
-                    try:
-                        yield to_lxml("<?xml version=\"1.0\" encoding=\"utf-8\" standalone=\"yes\" ?><Event>" + xml), None
-                    except etree.XMLSyntaxError as e:
-                        yield xml, e
+                parts.append(line.replace("<?xml version=\"1.0\" encoding=\"utf-8\" standalone=\"yes\"?>", "").replace("</Events>", "").replace("<Events>", ""))
+        xdata = "".join(parts)
+        del parts
+        xml_list = re.split("<Event xmlns=[\'\"]http://schemas.microsoft.com/win/2004/08/events/event[\'\"]>", xdata)
+        del xdata
+        for xml in xml_list:
+            if xml.startswith("<System>"):
+                eid = _raw_event_id(xml)
+                if wanted_ids is not None and eid is not None and eid not in wanted_ids:
+                    yield None, None, eid
+                    continue
+                try:
+                    yield to_lxml("<?xml version=\"1.0\" encoding=\"utf-8\" standalone=\"yes\" ?><Event>" + xml), None, eid
+                except etree.XMLSyntaxError as e:
+                    yield xml, e, eid
 
 
 def convert_logtime(logtime, tzone):
@@ -3510,6 +3545,9 @@ def git_clone_pull(url, download_path):
 
 
 # Load sigma rules
+SIGMA_IGNORED_DIRS = {".github", "test", "tests", "config", "configs"}
+
+
 def load_sigma(download_path):
     """
     Load Sigma rules
@@ -3535,9 +3573,16 @@ def load_sigma(download_path):
         if os.path.isdir(custom_dir) and os.path.abspath(custom_dir) != os.path.abspath(download_path):
             sigma_rules_files += glob.glob(custom_dir + '/**/*.yml', recursive=True)
         
+        skipped_dirs = 0
         for rules_file in sigma_rules_files:
-            # ignore rules
-            if ".github" in rules_file or "config" in rules_file or "test" in rules_file:
+            # Ignore the SigmaHQ repository's non-rule folders (.github, tests, config). Matching only
+            # folder names inside the rules tree: the previous substring test on the whole path dropped
+            # real rules (e.g. "...testsigning...", "..._config_...") and, when LogonTracer was installed
+            # under a folder whose name contained "test" or "config", every rule.
+            root = custom_dir if os.path.abspath(rules_file).startswith(os.path.abspath(custom_dir) + os.sep) else download_path
+            folders = os.path.relpath(os.path.dirname(rules_file), root).split(os.sep)
+            if any(part.lower() in SIGMA_IGNORED_DIRS for part in folders):
+                skipped_dirs += 1
                 continue
 
             try:
@@ -3599,6 +3644,8 @@ def load_sigma(download_path):
         logger.error("[!] Not found {0}.".format(download_path))
 
     logger.info("[+] Loaded {0} sigma rules for security event log analysis.".format(len(sigma_rules)))
+    if os.path.exists(download_path) and skipped_dirs:
+        logger.info("[+] {0} file(s) in .github/tests/config folders ignored.".format(skipped_dirs))
     
     return sigma_rules, set(eventids)
 
@@ -3649,7 +3696,7 @@ def sigma_scan_evtx(evtx_files, sigma_rules_path, timezone=0):
         # Parse EVTX file directly (not using xml_records which depends on args)
         try:
             with open(evtx_file, "rb") as evtx:
-                parser = PyEvtxParser(evtx)
+                parser = PyEvtxParser(evtx, number_of_threads=1)
                 for record in parser.records():
                     total_events += 1
                     
@@ -4301,6 +4348,215 @@ def depth(k):
 
 
 # Parse the EVTX file
+# Batched graph writes: one UNWIND per batch inside a write transaction instead of one auto-commit
+# query per row. With the indexes below, MATCH on Username/IPAddress no longer scans every node.
+NEO4J_WRITE_BATCH = 5000
+
+statement_ip_batch = """
+  UNWIND $rows AS row
+  MERGE (ip:IPAddress{ IP: row.IP })
+  SET ip.rank = row.rank, ip.hostname = row.hostname, ip.status = row.status
+  """
+
+statement_user_batch = """
+  UNWIND $rows AS row
+  MERGE (user:Username{ user: row.user })
+  SET user.rights = row.rights, user.sid = row.sid, user.rank = row.rank, user.status = row.status,
+      user.counts = row.counts, user.counts4624 = row.counts4624, user.counts4625 = row.counts4625,
+      user.counts4768 = row.counts4768, user.counts4769 = row.counts4769, user.counts4776 = row.counts4776,
+      user.detect = row.detect
+  """
+
+statement_domain_batch = """
+  UNWIND $rows AS row
+  MERGE (domain:Domain{ domain: row.domain })
+  """
+
+statement_r_batch = """
+  UNWIND $rows AS row
+  MATCH (user:Username{ user: row.user })
+  MATCH (ip:IPAddress{ IP: row.IP })
+  CREATE (ip)-[event:Event]->(user)
+  SET event.id = row.id, event.logintype = row.logintype, event.status = row.status,
+      event.count = row.count, event.authname = row.authname, event.servicename = row.servicename,
+      event.ticketencryptiontype = row.ticketencryptiontype, event.date = row.date
+  """
+
+statement_dr_batch = """
+  UNWIND $rows AS row
+  MATCH (domain:Domain{ domain: row.domain })
+  MATCH (user:Username{ user: row.user })
+  CREATE (user)-[group:Group]->(domain)
+  """
+
+NEO4J_INDEXES = [
+    "CREATE INDEX logontracer_username_user IF NOT EXISTS FOR (n:Username) ON (n.user)",
+    "CREATE INDEX logontracer_ipaddress_ip IF NOT EXISTS FOR (n:IPAddress) ON (n.IP)",
+    "CREATE INDEX logontracer_domain_domain IF NOT EXISTS FOR (n:Domain) ON (n.domain)",
+    "CREATE INDEX logontracer_id_id IF NOT EXISTS FOR (n:ID) ON (n.id)",
+]
+
+
+def neo4j_ensure_indexes(session):
+    """Create the lookup indexes used by the MATCH clauses (idempotent; Neo4j 4.x/5.x syntax)."""
+    for statement in NEO4J_INDEXES:
+        try:
+            session.run(statement).consume()
+        except Exception as e:
+            logger.warning("[!] Could not create Neo4j index ({0}); import continues without it.".format(type(e).__name__))
+
+
+def neo4j_clear_database(session, batch=10000):
+    """
+    Delete all nodes and relationships in batches. A single 'MATCH (n) DETACH DELETE n' runs as one
+    transaction and can exhaust the Neo4j heap on a graph with millions of relationships.
+    """
+    while True:
+        deleted = session.run("MATCH (n) WITH n LIMIT $batch DETACH DELETE n RETURN count(*) AS deleted",
+                              {"batch": batch}).single()["deleted"]
+        if not deleted:
+            break
+
+
+def _neo4j_value(value):
+    """numpy scalars -> plain Python values, so the stored property types do not depend on pandas dtypes."""
+    return value.item() if hasattr(value, "item") and not isinstance(value, (str, bytes)) else value
+
+
+def neo4j_write_batches(session, query, rows, batch=NEO4J_WRITE_BATCH):
+    """Run an UNWIND query over rows in batches, each batch in its own write transaction."""
+    def _work(tx, chunk):
+        tx.run(query, {"rows": chunk}).consume()
+
+    write = getattr(session, "execute_write", None) or session.write_transaction
+    for start in range(0, len(rows), batch):
+        write(_work, rows[start:start + batch])
+
+
+def write_graph(session, event_set, event_set_bydate, username_set, admins, addusers, delusers, addgroups,
+                removegroups, sids, hosts, domains, domain_set_uniq, timelines, detects, ranks, engine,
+                starttime, endtime, deletelog, policylist, es_client=None, es_timestamp=None):
+    """Write the analysed data to Neo4j (and to Elasticsearch when es_client is given)."""
+    neo4j_ensure_indexes(session)
+
+    hosts_inv = {v: k for k, v in hosts.items()}
+    ip_rows = []
+    for ipaddress in event_set["ipaddress"].drop_duplicates():
+        if ipaddress in hosts_inv:
+            hostname = hosts_inv[ipaddress]
+        else:
+            hostname = ipaddress
+        ip_rows.append({"IP": ipaddress, "rank": ranks[ipaddress], "hostname": hostname,
+                        "status": engine.host_status(ipaddress) or "-"})
+        # add host data to Elasticsearch
+        if es_client is not None:
+            es_doc = es_doc_ip.format(**{"datetime": es_timestamp, "IP": ipaddress, "rank": ranks[ipaddress], "hostname": hostname})
+            post_es("logontracer-host-index", es_client, es_doc)
+    neo4j_write_batches(session, statement_ip_batch, ip_rows)
+
+    user_rows = []
+    for i, username in enumerate(username_set):
+        sid = sids.get(username, "-")
+        if username in admins:
+            rights = "system"
+        else:
+            rights = "user"
+        ustatus = ""
+        if username in addusers:
+            ustatus += "Created(" + addusers[username] + ") "
+        if username in delusers:
+            ustatus += "Deleted(" + delusers[username] + ") "
+        if sid in addgroups:
+            ustatus += addgroups[sid]
+        if sid in removegroups:
+            ustatus += removegroups[sid]
+        ustatus += engine.user_status(username)
+        if not ustatus:
+            ustatus = "-"
+
+        user_rows.append({"user": username[:-1], "rank": ranks[username], "rights": rights, "sid": sid, "status": ustatus,
+                          "counts": ",".join(map(str, timelines[i*6])), "counts4624": ",".join(map(str, timelines[i*6+1])),
+                          "counts4625": ",".join(map(str, timelines[i*6+2])), "counts4768": ",".join(map(str, timelines[i*6+3])),
+                          "counts4769": ",".join(map(str, timelines[i*6+4])), "counts4776": ",".join(map(str, timelines[i*6+5])),
+                          "detect": ",".join(map(str, detects[i]))})
+        # add user data to Elasticsearch
+        if es_client is not None:
+            es_doc = es_doc_user.format(**{"datetime": es_timestamp, "user": username[:-1], "rights": rights, "sid": sid, "status": ustatus, "rank": ranks[username]})
+            post_es("logontracer-user-index", es_client, es_doc)
+    neo4j_write_batches(session, statement_user_batch, user_rows)
+
+    neo4j_write_batches(session, statement_domain_batch, [{"domain": domain} for domain in domains])
+
+    # add the (username)-(event)-(ip) links
+    event_rows = [{"user": row["username"][:-1], "IP": row["ipaddress"], "id": _neo4j_value(row["eventid"]),
+                   "logintype": _neo4j_value(row["logintype"]), "status": row["status"], "count": _neo4j_value(row["count"]),
+                   "authname": row["authname"], "date": _neo4j_value(row["date"]), "servicename": row["servicename"],
+                   "ticketencryptiontype": row["ticketencryptiontype"]}
+                  for row in event_set_bydate.to_dict("records")]
+    neo4j_write_batches(session, statement_r_batch, event_rows)
+
+    # add (username)-()-(domain) links
+    neo4j_write_batches(session, statement_dr_batch, [{"user": username[:-1], "domain": domain} for username, domain in domain_set_uniq])
+
+    # add the date node to neo4j
+    session.run(statement_date, {"Daterange": "Daterange", "start": datetime.datetime(*starttime.timetuple()[:4]).strftime("%Y-%m-%d %H:%M:%S"),
+                                 "end": datetime.datetime(*endtime.timetuple()[:4]).strftime("%Y-%m-%d %H:%M:%S")})
+
+    # add one delete flag node per audit-log clear: deletelog is a flat list of (time, user, domain);
+    # only the first clear used to be written.
+    for k in range(0, len(deletelog) - 2, 3):
+        session.run(statement_del, {"deletetime": deletelog[k], "user": deletelog[k + 1], "domain": deletelog[k + 2]})
+
+    if len(policylist):
+        id = 0
+        for policy in policylist:
+            if policy[2] in CATEGORY_IDs:
+                category = CATEGORY_IDs[policy[2]]
+            else:
+                category = policy[2]
+            if policy[3] in AUDITING_CONSTANTS:
+                sub = AUDITING_CONSTANTS[policy[3]]
+            else:
+                sub = policy[3]
+            username = policy[1]
+            # add the policy id node to neo4j
+            session.run(statement_pl, {"id": id, "changetime": policy[0], "category": category, "sub": sub})
+            # add (username)-(policy)-(id) link to neo4j
+            session.run(statement_pr, {"user": username[:-1], "id": id, "date": policy[4]})
+            id += 1
+
+    logger.info("[+] Creation of a graph data finished.")
+
+
+def _first_event_time(path):
+    """Timestamp string of the first record of an EVTX/XML file ("" if it cannot be read)."""
+    try:
+        if args.evtx:
+            from evtx import PyEvtxParser
+            with open(path, "rb") as fh:
+                for record in PyEvtxParser(fh, number_of_threads=1).records():
+                    return str(record.get("timestamp", ""))
+        else:
+            with open(path, "r", encoding="utf8", errors="ignore") as fh:
+                for line in fh:
+                    match = re.search(r'SystemTime=[\'"]([^\'"]+)', line)
+                    if match:
+                        return match.group(1)
+    except Exception:
+        logger.warning("[!] Could not read the first event time of {0}.".format(os.path.basename(path)))
+    return ""
+
+
+def sort_by_first_event_time(paths):
+    """Return the files ordered by the time of their first record (stable for unreadable files)."""
+    if len(paths) < 2:
+        return list(paths)
+    ordered = sorted(paths, key=_first_event_time)
+    if ordered != list(paths):
+        logger.info("[+] Files reordered by first event time.")
+    return ordered
+
+
 def parse_evtx(evtx_list, case):
     import pandas as pd
     import pickle
@@ -4351,6 +4607,14 @@ def parse_evtx(evtx_list, case):
             sids = pickle.load(f)
         with open(os.path.join(cache_dir, "hosts.pkl"), "rb") as f:
             hosts = pickle.load(f)
+        # (Computer -> EventRecordIDs) of the events already imported, to skip duplicates on --add.
+        # Caches written by older versions do not have it.
+        seen_records = {}
+        if os.path.exists(os.path.join(cache_dir, "seen_records.pkl")):
+            with open(os.path.join(cache_dir, "seen_records.pkl"), "rb") as f:
+                seen_records = pickle.load(f)
+        else:
+            logger.info("[+] Cache has no record index (older version): duplicates of earlier imports cannot be detected.")
         # dcsync.pkl / dcshadow.pkl from older versions are ignored on purpose:
         # the previous heuristics flagged any 4662/5137 event (false positives).
         detection_state = None
@@ -4378,6 +4642,7 @@ def parse_evtx(evtx_list, case):
         removegroups = {}
         sids = {}
         hosts = {}
+        seen_records = {}
         detection_state = None
         starttime = None
         endtime = None
@@ -4413,7 +4678,7 @@ def parse_evtx(evtx_list, case):
     if args.todate:
         try:
             tdatetime = datetime.datetime.strptime(args.todate, "%Y-%m-%dT%H:%M:%S")
-            logger.info("[+] Parse the EVTX from {0}.".format(tdatetime.strftime("%Y-%m-%d %H:%M:%S")))
+            logger.info("[+] Parse the EVTX to {0}.".format(tdatetime.strftime("%Y-%m-%d %H:%M:%S")))
         except:
             logger.error("[!] To date does not match format '%Y-%m-%dT%H:%M:%S'.")
             sys.exit(1)
@@ -4456,29 +4721,67 @@ def parse_evtx(evtx_list, case):
     ml_parts = [ml_frame]
     count_parts = [count_set]
 
+    # Process files in chronological order: the sliding-window detections and the HMM sequences
+    # assume time order, and an upload does not guarantee it.
+    evtx_list = sort_by_first_event_time(evtx_list)
+
+    event_id_set = set(EVENT_ID)
+    sigma_id_set = set(sigma_eventids)
+    wanted_ids = event_id_set | sigma_id_set | {1102}
+    parse_errors = 0
+    duplicates = 0
+    # O(1) membership tests; the lists keep their order (timelines are indexed by position)
+    # and their pickle format.
+    username_seen = set(username_set)
+    admins_seen = set(admins)
+    domains_seen = set(domains)
+    ntmlauth_seen = set(ntmlauth)
+    domain_pairs_seen = set(map(tuple, domain_set))
+
     for evtx_file in evtx_list:
         logger.info("[+] Parse the EVTX file {0}.".format(evtx_file))
 
-        for node, err in xml_records(evtx_file):
+        for node, err, raw_eid in xml_records(evtx_file, wanted_ids):
             if err is not None:
+                parse_errors += 1
                 continue
             count += 1
-            eventid = int(node.xpath("/Event/System/EventID")[0].text)
 
             if not count % 100:
                 sys.stdout.write("\r[+] Now loading {0} records.".format(count))
                 sys.stdout.flush()
 
-            if eventid in EVENT_ID or eventid in sigma_eventids:
+            if node is None:
+                # EventID not used by LogonTracer, the rule engine or the Sigma rules
+                continue
+            eventid = int(node.xpath("/Event/System/EventID")[0].text)
+
+            # The same event in two overlapping exports (or imported again with --add) must be
+            # counted once: duplicates inflated counts, timelines, ChangeFinder and PageRank.
+            # An event is marked as imported only once it passes the date filter, so a later --add
+            # with a wider -f/-t range still imports the events this run left out.
+            record_id = node.findtext("System/EventRecordID")
+            seen_ids = None
+            if record_id and record_id.strip().isdigit():
+                seen_ids = seen_records.setdefault(node.findtext("System/Computer") or "-", set())
+                record_id = int(record_id)
+                if record_id in seen_ids:
+                    duplicates += 1
+                    continue
+
+            if eventid in event_id_set or eventid in sigma_id_set:
                 logtime = node.xpath("/Event/System/TimeCreated")[0].get("SystemTime")
                 etime = convert_logtime(logtime, tzone)
                 stime = datetime.datetime(*etime.timetuple()[:4])
                 if args.fromdate or args.todate:
                     if args.fromdate and fdatetime > etime:
                         continue
+                    # skip (not break): break only left the current file, and records are not
+                    # guaranteed to be in time order
                     if args.todate and tdatetime < etime:
-                        endtime = stime
-                        break
+                        continue
+                if seen_ids is not None:
+                    seen_ids.add(record_id)
 
                 if starttime is None:
                     starttime = stime
@@ -4516,7 +4819,8 @@ def parse_evtx(evtx_list, case):
                                 username = username.lower() + "@"
                             else:
                                 username = "-"
-                    if username not in admins and username != "-":
+                    if username not in admins_seen and username != "-":
+                        admins_seen.add(username)
                         admins.append(username)
                 ###
                 # Detect removed user account and added user account.
@@ -4638,7 +4942,8 @@ def parse_evtx(evtx_list, case):
                         if eventid in [4768, 4769] and data.get("Name") == "TicketEncryptionType" and data.text is not None:
                             ticketencryptiontype = convert_ticket_encryption_type(data.text)
 
-                    if username != "-" and username != "anonymous logon" and ipaddress != "::1" and ipaddress != "127.0.0.1" and (ipaddress != "-" or hostname != "-"):
+                    # username is already normalised ("name@"), so compare with the normalised form
+                    if username != "-" and username != "anonymous logon@" and ipaddress != "::1" and ipaddress != "127.0.0.1" and (ipaddress != "-" or hostname != "-"):
                         # accumulate event data for batch processing
                         if ipaddress != "-":
                             batch_events.append([eventid, ipaddress, username, logintype, status, authname, servicename, ticketencryptiontype, int(stime.timestamp())])
@@ -4665,13 +4970,16 @@ def parse_evtx(evtx_list, case):
                             batch_ml_events.clear()
                             batch_count_events.clear()
 
-                        if domain != "-":
+                        if domain != "-" and (username, domain) not in domain_pairs_seen:
+                            domain_pairs_seen.add((username, domain))
                             domain_set.append([username, domain])
 
-                        if username not in username_set:
+                        if username not in username_seen:
+                            username_seen.add(username)
                             username_set.append(username)
 
-                        if domain not in domains and domain != "-":
+                        if domain not in domains_seen and domain != "-":
+                            domains_seen.add(domain)
                             domains.append(domain)
 
                         if sid != "-":
@@ -4680,7 +4988,8 @@ def parse_evtx(evtx_list, case):
                         if hostname != "-" and ipaddress != "-":
                             hosts[ipaddress] = hostname
 
-                        if authname == "NTLM" and username not in ntmlauth:
+                        if authname == "NTLM" and username not in ntmlauth_seen:
+                            ntmlauth_seen.add(username)
                             ntmlauth.append(username)
                 ###
                 # Sigma rule detection
@@ -4720,16 +5029,22 @@ def parse_evtx(evtx_list, case):
             # EventID 1102: The audit log was cleared
             ###
             if eventid == 1102:
+                if seen_ids is not None:
+                    seen_ids.add(record_id)
                 logtime = node.xpath("/Event/System/TimeCreated")[0].get("SystemTime")
                 etime = convert_logtime(logtime, tzone)
-                deletelog.append(etime.strftime("%Y-%m-%d %H:%M:%S"))
 
                 namespace = "http://manifests.microsoft.com/win/2004/08/windows/eventlog"
                 user_data = node.xpath("/Event/UserData/ns:LogFileCleared/ns:SubjectUserName", namespaces={"ns": namespace})
                 domain_data = node.xpath("/Event/UserData/ns:LogFileCleared/ns:SubjectDomainName", namespaces={"ns": namespace})
+                # EventID 1102 from another provider has no LogFileCleared: record it with "-"
+                # instead of raising IndexError and losing the whole import.
+                user_text = user_data[0].text if user_data else None
+                domain_text = domain_data[0].text if domain_data else None
 
-                if user_data[0].text is not None:
-                    username = user_data[0].text.split("@")[0]
+                deletelog.append(etime.strftime("%Y-%m-%d %H:%M:%S"))
+                if user_text is not None:
+                    username = user_text.split("@")[0]
                     if username[-1:] not in "$":
                         deletelog.append(username.lower())
                     else:
@@ -4737,8 +5052,8 @@ def parse_evtx(evtx_list, case):
                 else:
                     deletelog.append("-")
 
-                if domain_data[0].text is not None:
-                    deletelog.append(domain_data[0].text)
+                if domain_text is not None:
+                    deletelog.append(domain_text)
                 else:
                     deletelog.append("-")
 
@@ -4757,6 +5072,13 @@ def parse_evtx(evtx_list, case):
     del event_parts, ml_parts, count_parts
     logger.info("\n[+] Load finished.")
     logger.info("[+] Total Event log is {0}.".format(count))
+    if parse_errors:
+        logger.warning("[!] {0} record(s) could not be parsed (invalid XML) and were skipped.".format(parse_errors))
+    if duplicates:
+        logger.info("[+] {0} duplicate record(s) skipped (same Computer and EventRecordID already imported).".format(duplicates))
+    if engine.late_events:
+        logger.warning("[!] {0} event(s) were older than events already processed (files out of order or --add "
+                       "with an older log). Window-based detections handle them, but review the import order.".format(engine.late_events))
 
     if not username_set or not len(event_set):
         logger.error("[!] This event log did not include logs to be visualized. Please check the details of the event log.")
@@ -4797,6 +5119,8 @@ def parse_evtx(evtx_list, case):
         pickle.dump(sids, f)
     with open(os.path.join(cache_dir, "hosts.pkl"), "wb") as f:
         pickle.dump(hosts, f)
+    with open(os.path.join(cache_dir, "seen_records.pkl"), "wb") as f:
+        pickle.dump(seen_records, f)
     with open(os.path.join(cache_dir, "detections.pkl"), "wb") as f:
         pickle.dump(engine.export_state(), f)
     with open(os.path.join(cache_dir, "date.pkl"), "wb") as f:
@@ -4820,7 +5144,18 @@ def parse_evtx(evtx_list, case):
         logger.info("[+] {0} event logs hit the Sigma rules.".format(len(sigma_results)))
         
         output_path = FPATH + "/static/" + SIGMA_RESULTS_FILE
-        
+
+        # --add: keep the hits of the files imported before (the list was reset when the cache was loaded)
+        if cache_loaded and os.path.exists(output_path):
+            try:
+                with open(output_path, "r", encoding="utf8") as f:
+                    previous = json.load(f)
+                if isinstance(previous, list):
+                    sigma_results = previous + sigma_results
+                    logger.info("[+] Kept {0} Sigma hit(s) from earlier imports.".format(len(previous)))
+            except (OSError, ValueError):
+                logger.warning("[!] Could not read the earlier Sigma results; they will be replaced.")
+
         with open(output_path, 'w', encoding='utf8') as f:
             json.dump(sigma_results, f, ensure_ascii=False, indent=2)
         
@@ -4872,7 +5207,7 @@ def parse_evtx(evtx_list, case):
         # duplicated every relationship of the earlier imports. The cache is the source
         # of truth, so the case database is emptied first.
         logger.info("[+] --add: rebuilding the graph of case {0} from the merged cache.".format(case))
-        session.run("MATCH (n) DETACH DELETE n")
+        neo4j_clear_database(session)
 
     if args.postes:
         # Parse Event log
@@ -4901,96 +5236,11 @@ def parse_evtx(evtx_list, case):
 
         es_timestamp = datetime.datetime.now().strftime('%Y-%m-%dT%H:%M:%S.%fZ')
 
-    hosts_inv = {v: k for k, v in hosts.items()}
-    for ipaddress in event_set["ipaddress"].drop_duplicates():
-        if ipaddress in hosts_inv:
-            hostname = hosts_inv[ipaddress]
-        else:
-            hostname = ipaddress
-        # add the IPAddress node to neo4j
-        session.run(statement_ip, {"IP": ipaddress, "rank": ranks[ipaddress], "hostname": hostname,
-                                     "status": engine.host_status(ipaddress) or "-"})
-
-        # add host data to Elasticsearch
-        if args.postes:
-            es_doc = es_doc_ip.format(**{"datetime": es_timestamp, "IP": ipaddress, "rank": ranks[ipaddress], "hostname": hostname})
-            post_es("logontracer-host-index", client, es_doc)
-
-    i = 0
-    for username in username_set:
-        sid = sids.get(username, "-")
-        if username in admins:
-            rights = "system"
-        else:
-            rights = "user"
-        ustatus = ""
-        if username in addusers:
-            ustatus += "Created(" + addusers[username] + ") "
-        if username in delusers:
-            ustatus += "Deleted(" + delusers[username] + ") "
-        if sid in addgroups:
-            ustatus += addgroups[sid]
-        if sid in removegroups:
-            ustatus += removegroups[sid]
-        ustatus += engine.user_status(username)
-        if not ustatus:
-            ustatus = "-"
-
-        # add the username node to neo4j
-        session.run(statement_user, {"user": username[:-1], "rank": ranks[username], "rights": rights, "sid": sid, "status": ustatus,
-                                         "counts": ",".join(map(str, timelines[i*6])), "counts4624": ",".join(map(str, timelines[i*6+1])),
-                                         "counts4625": ",".join(map(str, timelines[i*6+2])), "counts4768": ",".join(map(str, timelines[i*6+3])),
-                                         "counts4769": ",".join(map(str, timelines[i*6+4])), "counts4776": ",".join(map(str, timelines[i*6+5])),
-                                         "detect": ",".join(map(str, detects[i]))})
-        i += 1
-
-        # add user data to Elasticsearch
-        if args.postes:
-            es_doc = es_doc_user.format(**{"datetime": es_timestamp, "user": username[:-1], "rights": rights, "sid": sid, "status": ustatus, "rank": ranks[username]})
-            post_es("logontracer-user-index", client, es_doc)
-
-    for domain in domains:
-        # add the domain node to neo4j
-        session.run(statement_domain, {"domain": domain})
-
-    for _, events in event_set_bydate.iterrows():
-        # add the (username)-(event)-(ip) link to neo4j
-        session.run(statement_r, {"user": events["username"][:-1], "IP": events["ipaddress"], "id": events["eventid"], "logintype": events["logintype"],
-                                      "status": events["status"], "count": events["count"], "authname": events["authname"], "date": events["date"], "servicename": events["servicename"],
-                                      "ticketencryptiontype": events["ticketencryptiontype"]})
-
-    for username, domain in domain_set_uniq:
-        # add (username)-()-(domain) link to neo4j
-        session.run(statement_dr, {"user": username[:-1], "domain": domain})
-
-    # add the date node to neo4j
-    session.run(statement_date, {"Daterange": "Daterange", "start": datetime.datetime(*starttime.timetuple()[:4]).strftime("%Y-%m-%d %H:%M:%S"),
-                                     "end": datetime.datetime(*endtime.timetuple()[:4]).strftime("%Y-%m-%d %H:%M:%S")})
-
-    if len(deletelog):
-        # add the delete flag node to neo4j
-        session.run(statement_del, {"deletetime": deletelog[0], "user": deletelog[1], "domain": deletelog[2]})
-
-    if len(policylist):
-        id = 0
-        for policy in policylist:
-            if policy[2] in CATEGORY_IDs:
-                category = CATEGORY_IDs[policy[2]]
-            else:
-                category = policy[2]
-            if policy[3] in AUDITING_CONSTANTS:
-                sub = AUDITING_CONSTANTS[policy[3]]
-            else:
-                sub = policy[3]
-            username = policy[1]
-            # add the policy id node to neo4j
-            session.run(statement_pl, {"id": id, "changetime": policy[0], "category": category, "sub": sub})
-            # add (username)-(policy)-(id) link to neo4j
-            session.run(statement_pr, {"user": username[:-1], "id": id, "date": policy[4]})
-            id += 1
-
-    #tx.process()
-    logger.info("[+] Creation of a graph data finished.")
+    write_graph(session, event_set, event_set_bydate, username_set, admins, addusers, delusers, addgroups,
+                removegroups, sids, hosts, domains, domain_set_uniq, timelines, detects, ranks, engine,
+                starttime, endtime, deletelog, policylist,
+                es_client=client if args.postes else None,
+                es_timestamp=es_timestamp if args.postes else None)
 
 # Parse from Elastic Search cluster
 # Porting by 0xThiebaut
@@ -5091,6 +5341,12 @@ def parse_es(case):
               should=queries,
               minimum_should_match=1)
     s = s.query(query)
+
+    event_rows = []
+    ml_rows = []
+    count_rows = []
+    username_seen = set()
+    domain_pairs_seen = set()
 
     # Execute the search
     for hit in s.scan():
@@ -5261,26 +5517,21 @@ def parse_es(case):
                     if eventid in [4768, 4769] and data.get("Name") == "TicketEncryptionType" and data.text is not None:
                         ticketencryptiontype = convert_ticket_encryption_type(data.text)
 
-                if username != "-" and username != "anonymous logon" and ipaddress != "::1" and ipaddress != "127.0.0.1" and (ipaddress != "-" or hostname != "-"):
-                    # generate pandas series
-                    if ipaddress != "-":
-                        event_series = pd.Series([eventid, ipaddress, username, logintype, status, authname, servicename, ticketencryptiontype, int(stime.timestamp())], index=event_set.columns)
-                        ml_series = pd.Series([etime.strftime("%Y-%m-%d %H:%M:%S"), username, ipaddress, eventid],  index=ml_frame.columns)
-                    else:
-                        event_series = pd.Series([eventid, hostname, username, logintype, status, authname, servicename, ticketencryptiontype, int(stime.timestamp())], index=event_set.columns)
-                        ml_series = pd.Series([etime.strftime("%Y-%m-%d %H:%M:%S"), username, hostname, eventid],  index=ml_frame.columns)
-                    # append pandas series to dataframe
-                    event_set = pd.concat([event_set, event_series.set_axis(event_set.columns).to_frame().T], ignore_index=True)
-                    ml_frame = pd.concat([ml_frame, ml_series.set_axis(ml_frame.columns).to_frame().T], ignore_index=True)
-                    # print("%s,%i,%s,%s,%s,%s" % (eventid, ipaddress, username, comment, logintype))
-                    count_series = pd.Series([stime.strftime("%Y-%m-%d %H:%M:%S"), eventid, username], index=count_set.columns)
-                    count_set = pd.concat([count_set, count_series.set_axis(count_set.columns).to_frame().T], ignore_index=True)
-                    # print("%s,%s" % (stime.strftime("%Y-%m-%d %H:%M:%S"), username))
+                # username is already normalised ("name@"), so compare with the normalised form
+                if username != "-" and username != "anonymous logon@" and ipaddress != "::1" and ipaddress != "127.0.0.1" and (ipaddress != "-" or hostname != "-"):
+                    # Rows are collected and turned into DataFrames once after the loop: a pd.concat per
+                    # event copied the whole frame every time (quadratic in the number of events).
+                    source = ipaddress if ipaddress != "-" else hostname
+                    event_rows.append([eventid, source, username, logintype, status, authname, servicename, ticketencryptiontype, int(stime.timestamp())])
+                    ml_rows.append([etime.strftime("%Y-%m-%d %H:%M:%S"), username, source, eventid])
+                    count_rows.append([stime.strftime("%Y-%m-%d %H:%M:%S"), eventid, username])
 
-                    if domain != "-":
+                    if domain != "-" and (username, domain) not in domain_pairs_seen:
+                        domain_pairs_seen.add((username, domain))
                         domain_set.append([username, domain])
 
-                    if username not in username_set:
+                    if username not in username_seen:
+                        username_seen.add(username)
                         username_set.append(username)
 
                     if domain not in domains and domain != "-":
@@ -5304,8 +5555,9 @@ def parse_es(case):
             etime = convert_logtime(logtime, tzone)
             deletelog.append(etime.strftime("%Y-%m-%d %H:%M:%S"))
 
-            if hasattr(event.user_data, "SubjectUserName"):
-                username = event.user_data.SubjectUserName.split("@")[0]
+            user_data = getattr(event, "user_data", None)
+            if user_data is not None and hasattr(user_data, "SubjectUserName"):
+                username = user_data.SubjectUserName.split("@")[0]
                 if username[-1:] not in "$":
                     deletelog.append(username.lower())
                 else:
@@ -5313,11 +5565,15 @@ def parse_es(case):
             else:
                 deletelog.append("-")
 
-            if hasattr(event.user_data, "SubjectDomainName"):
-                deletelog.append(event.user_data.SubjectDomainName)
+            if user_data is not None and hasattr(user_data, "SubjectDomainName"):
+                deletelog.append(user_data.SubjectDomainName)
             else:
                 deletelog.append("-")
 
+    if event_rows:
+        event_set = pd.concat([event_set, pd.DataFrame(event_rows, columns=event_set.columns)], ignore_index=True)
+        ml_frame = pd.concat([ml_frame, pd.DataFrame(ml_rows, columns=ml_frame.columns)], ignore_index=True)
+        count_set = pd.concat([count_set, pd.DataFrame(count_rows, columns=count_set.columns)], ignore_index=True)
     print("\n[+] Load finished.")
     logger.info("[+] Total Event log is {0}.".format(count))
 
@@ -5394,95 +5650,11 @@ def parse_es(case):
 
         es_timestamp = datetime.datetime.now().strftime('%Y-%m-%dT%H:%M:%S.%fZ')
 
-    hosts_inv = {v: k for k, v in hosts.items()}
-    for ipaddress in event_set["ipaddress"].drop_duplicates():
-        if ipaddress in hosts_inv:
-            hostname = hosts_inv[ipaddress]
-        else:
-            hostname = ipaddress
-        # add the IPAddress node to neo4j
-        session.run(statement_ip, {"IP": ipaddress, "rank": ranks[ipaddress], "hostname": hostname,
-                                     "status": engine.host_status(ipaddress) or "-"})
-
-        # add host data to Elasticsearch
-        if args.postes:
-            es_doc = es_doc_ip.format(**{"datetime": es_timestamp, "IP": ipaddress, "rank": ranks[ipaddress], "hostname": hostname})
-            post_es("logontracer-host-index", client, es_doc)
-
-    i = 0
-    for username in username_set:
-        sid = sids.get(username, "-")
-        if username in admins:
-            rights = "system"
-        else:
-            rights = "user"
-        ustatus = ""
-        if username in addusers:
-            ustatus += "Created(" + addusers[username] + ") "
-        if username in delusers:
-            ustatus += "Deleted(" + delusers[username] + ") "
-        if sid in addgroups:
-            ustatus += addgroups[sid]
-        if sid in removegroups:
-            ustatus += removegroups[sid]
-        ustatus += engine.user_status(username)
-        if not ustatus:
-            ustatus = "-"
-
-        # add the username node to neo4j
-        session.run(statement_user, {"user": username[:-1], "rank": ranks[username], "rights": rights, "sid": sid, "status": ustatus,
-                                         "counts": ",".join(map(str, timelines[i*6])), "counts4624": ",".join(map(str, timelines[i*6+1])),
-                                         "counts4625": ",".join(map(str, timelines[i*6+2])), "counts4768": ",".join(map(str, timelines[i*6+3])),
-                                         "counts4769": ",".join(map(str, timelines[i*6+4])), "counts4776": ",".join(map(str, timelines[i*6+5])),
-                                         "detect": ",".join(map(str, detects[i]))})
-        i += 1
-
-        # add user data to Elasticsearch
-        if args.postes:
-            es_doc = es_doc_user.format(**{"datetime": es_timestamp, "user": username[:-1], "rights": rights, "sid": sid, "status": ustatus, "rank": ranks[username]})
-            post_es("logontracer-user-index", client, es_doc)
-
-    for domain in domains:
-        # add the domain node to neo4j
-        session.run(statement_domain, {"domain": domain})
-
-    for _, events in event_set_bydate.iterrows():
-        # add the (username)-(event)-(ip) link to neo4j
-        session.run(statement_r, {"user": events["username"][:-1], "IP": events["ipaddress"], "id": events["eventid"], "logintype": events["logintype"],
-                                      "status": events["status"], "count": events["count"], "authname": events["authname"], "date": events["date"], "servicename": events["servicename"],
-                                      "ticketencryptiontype": events["ticketencryptiontype"]})
-
-    for username, domain in domain_set_uniq:
-        # add (username)-()-(domain) link to neo4j
-        session.run(statement_dr, {"user": username[:-1], "domain": domain})
-
-    # add the date node to neo4j
-    session.run(statement_date, {"Daterange": "Daterange", "start": datetime.datetime(*starttime.timetuple()[:4]).strftime("%Y-%m-%d %H:%M:%S"),
-                                     "end": datetime.datetime(*endtime.timetuple()[:4]).strftime("%Y-%m-%d %H:%M:%S")})
-
-    if len(deletelog):
-        # add the delete flag node to neo4j
-        session.run(statement_del, {"deletetime": deletelog[0], "user": deletelog[1], "domain": deletelog[2]})
-
-    if len(policylist):
-        id = 0
-        for policy in policylist:
-            if policy[2] in CATEGORY_IDs:
-                category = CATEGORY_IDs[policy[2]]
-            else:
-                category = policy[2]
-            if policy[3] in AUDITING_CONSTANTS:
-                sub = AUDITING_CONSTANTS[policy[3]]
-            else:
-                sub = policy[3]
-            username = policy[1]
-            # add the policy id node to neo4j
-            session.run(statement_pl, {"id": id, "changetime": policy[0], "category": category, "sub": sub})
-            # add (username)-(policy)-(id) link to neo4j
-            session.run(statement_pr, {"user": username[:-1], "id": id, "date": policy[4]})
-            id += 1
-
-    logger.info("[+] Creation of a graph data finished.")
+    write_graph(session, event_set, event_set_bydate, username_set, admins, addusers, delusers, addgroups,
+                removegroups, sids, hosts, domains, domain_set_uniq, timelines, detects, ranks, engine,
+                starttime, endtime, deletelog, policylist,
+                es_client=client if args.postes else None,
+                es_timestamp=es_timestamp if args.postes else None)
 
 # AI Settings page
 @app.route('/ai-settings', methods=['GET', 'POST'])
@@ -5661,7 +5833,7 @@ def main():
             neo4j_uri = "bolt://" + NEO4J_SERVER + ":" + NEO4J_PORT
             delete_driver = GraphDatabase.driver(neo4j_uri, auth=(NEO4J_USER, NEO4J_PASSWORD))
             with delete_driver.session(database=case) as session:
-                session.run("MATCH (n) DETACH DELETE n")
+                neo4j_clear_database(session)
             delete_driver.close()
         except Exception as e:
             logger.error("[!] Can't connect Neo4j Database: {0}".format(str(e)))
