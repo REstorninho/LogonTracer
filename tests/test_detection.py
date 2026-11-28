@@ -107,6 +107,35 @@ def test_kerberoasting_outside_window():
     assert not e.user_flags
 
 
+def test_kerberoasting_out_of_order_no_false_positive():
+    # Files imported newest first: the old event must not be counted in the newer window.
+    e = engine(kerberoast_threshold=3, kerberoast_window=300)
+    base = {"TargetUserName": "ana", "TicketEncryptionType": "0x17"}
+    e.process(4769, at(10000), dict(base, ServiceName="a"))
+    e.process(4769, at(10001), dict(base, ServiceName="b"))
+    e.process(4769, at(0), dict(base, ServiceName="c"))   # 2.7 h earlier
+    assert not e.user_flags
+    assert e.late_events == 1
+
+
+def test_kerberoasting_out_of_order_still_detected():
+    # Same burst, delivered in reverse order: detected exactly as in chronological order.
+    e = engine(kerberoast_threshold=3, kerberoast_window=300)
+    base = {"TargetUserName": "ana", "TicketEncryptionType": "0x17"}
+    for sec, svc in ((200, "c"), (100, "b"), (0, "a")):
+        e.process(4769, at(sec), dict(base, ServiceName=svc))
+    assert "Kerberoasting" in e.user_flags["ana@"]
+
+
+def test_bruteforce_out_of_order_no_false_positive():
+    e = engine(bruteforce_threshold=3, bruteforce_window=600)
+    f = {"TargetUserName": "ana", "SubStatus": "0xc000006a", "IpAddress": "192.0.2.33"}
+    e.process(4625, at(5000), f)
+    e.process(4625, at(5001), f)
+    e.process(4625, at(0), f)
+    assert not e.user_flags
+
+
 def test_asrep_roasting():
     e = engine()
     e.process(4768, at(0), {"TargetUserName": "ana", "PreAuthType": "2", "Status": "0x0"})
