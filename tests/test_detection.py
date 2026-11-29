@@ -263,3 +263,105 @@ def test_password_reset_after_creation_is_not_flagged():
     assert "admin@" not in e.user_flags
     e.process(4724, at(1000), {"SubjectUserName": "admin", "TargetUserName": "nova"})
     assert "PasswordReset" in e.user_flags["admin@"]
+
+
+# --- Coverage added for hunting gaps (synthetic placeholders) -------------------
+
+def test_ntlm_spray_4776_on_dc():
+    e = engine(spray_threshold=3)
+    for i in range(3):  # 4776: field Status, source Workstation (Microsoft Learn, event 4776)
+        e.process(4776, at(i), {"TargetUserName": "user%d" % i, "Workstation": "WS01", "Status": "0xc000006a"})
+    assert "PasswordSpray" in e.host_flags["ws01"]
+
+
+def test_4776_success_is_not_a_failure():
+    e = engine(spray_threshold=1, bruteforce_threshold=1)
+    e.process(4776, at(0), {"TargetUserName": "ana", "Workstation": "WS01", "Status": "0x0"})
+    assert not e.host_flags and not e.user_flags
+
+
+def test_kerberos_user_enumeration_4768_0x6():
+    e = engine(user_enum_threshold=5, spray_threshold=50)
+    for i in range(5):
+        e.process(4768, at(i), {"TargetUserName": "nobody%d" % i, "Status": "0x6", "IpAddress": "::ffff:192.0.2.40"})
+    assert "UserEnum" in e.host_flags["192.0.2.40"]
+    assert "PasswordSpray" not in e.host_flags["192.0.2.40"]
+
+
+def test_4768_bad_password_counts_as_failure_not_asrep():
+    e = engine(bruteforce_threshold=3)
+    for i in range(3):
+        e.process(4768, at(i), {"TargetUserName": "ana", "Status": "0x18", "PreAuthType": "0", "IpAddress": "192.0.2.41"})
+    assert "BruteForce" in e.user_flags["ana@"]
+    assert "ASREPRoast" not in e.user_flags["ana@"]
+
+
+def test_bruteforce_not_doubled_by_member_and_dc_logs():
+    # the same attempt logged as 4625 (member) and 4776 (DC) in the same second counts once
+    e = engine(bruteforce_threshold=4)
+    for i in range(2):
+        e.process(4625, at(i), {"TargetUserName": "ana", "SubStatus": "0xc000006a", "IpAddress": "192.0.2.42"})
+        e.process(4776, at(i), {"TargetUserName": "ana", "Status": "0xc000006a", "Workstation": "WS02"})
+    assert "BruteForce" not in e.user_flags.get("ana@", {})
+
+
+def test_rc4_tgt_is_opt_in():
+    f = {"TargetUserName": "ana", "Status": "0x0", "PreAuthType": "2", "TicketEncryptionType": "0x17",
+         "IpAddress": "192.0.2.43"}
+    e = engine()
+    e.process(4768, at(0), f)
+    assert not e.user_flags
+    e = engine(rc4_tgt=True)
+    e.process(4768, at(0), f)
+    assert "RC4TGT" in e.user_flags["ana@"]
+
+
+def test_privileged_group_add_by_rid_and_name():
+    e = engine()
+    e.process(4728, at(0), {"SubjectUserName": "admin1", "TargetUserName": "Domain Admins",
+                            "TargetSid": "S-1-5-21-1-2-3-512", "MemberName": "CN=Ana Silva,OU=U,DC=exemplo,DC=pt"})
+    assert "PrivilegedGroupAdd" in e.user_flags["admin1@"]
+    assert "PrivilegedGroupAdd" in e.user_flags["ana silva@"]
+    e.process(4732, at(1), {"SubjectUserName": "admin2", "TargetUserName": "Administradores",
+                            "TargetSid": "S-1-5-32-544", "MemberName": "-"})
+    assert "PrivilegedGroupAdd" in e.user_flags["admin2@"]
+    e.process(4756, at(2), {"SubjectUserName": "admin3", "TargetUserName": "DnsAdmins",
+                            "TargetSid": "S-1-5-21-1-2-3-1101", "MemberName": "-"})
+    assert "PrivilegedGroupAdd" in e.user_flags["admin3@"]
+
+
+def test_ordinary_group_add_not_flagged():
+    e = engine()
+    e.process(4728, at(0), {"SubjectUserName": "admin1", "TargetUserName": "Marketing",
+                            "TargetSid": "S-1-5-21-1-2-3-1105", "MemberName": "CN=Ana,DC=exemplo,DC=pt"})
+    assert not e.user_flags
+
+
+def test_log_cleared_and_audit_policy_change():
+    e = engine()
+    e.process(1102, at(0), {"SubjectUserName": "ana"})
+    e.process(4719, at(1), {"SubjectUserName": "rui"})
+    e.process(4719, at(2), {"SubjectUserName": "DC01$"})  # GPO refresh by the DC: ignored
+    assert "LogCleared" in e.user_flags["ana@"]
+    assert "AuditPolicyChange" in e.user_flags["rui@"]
+    assert set(e.user_flags) == {"ana@", "rui@"}
+    assert {"ana@", "rui@"} <= e.high_severity_users()
+
+
+def test_4738_dont_require_preauth_set():
+    # SAM codes (MS-SAMR 2.2.1.12): 0x10 normal account, 0x10000 DONT_REQUIRE_PREAUTH
+    e = engine()
+    e.process(4738, at(0), {"SubjectUserName": "admin1", "TargetUserName": "svc1",
+                            "OldUacValue": "0x10", "NewUacValue": "0x10010"})
+    assert "DontReqPreauth" in e.user_flags["svc1@"]
+    assert "DontReqPreauth" in e.user_flags["admin1@"]
+
+
+def test_4738_flag_removed_or_unchanged_not_flagged():
+    e = engine()
+    # Microsoft Learn sample: 0x15 -> 0x211 (password-not-required removed, dont-expire added)
+    e.process(4738, at(0), {"SubjectUserName": "admin1", "TargetUserName": "ana",
+                            "OldUacValue": "0x15", "NewUacValue": "0x211"})
+    e.process(4738, at(1), {"SubjectUserName": "admin1", "TargetUserName": "rui",
+                            "OldUacValue": "0x10010", "NewUacValue": "0x10010"})
+    assert not e.user_flags

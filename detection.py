@@ -43,6 +43,25 @@ WEAK_KERBEROS_ETYPES = ("0x17", "0x18", "23", "24")
 # 4625 Status/SubStatus and 4771 Status (Failure Code) values that mean "wrong password"
 # or "unknown user" (spraying/brute force), not lockouts or disabled accounts.
 BAD_CREDENTIAL_CODES = ("0xc000006a", "0xc0000064", "0x18", "0x6")
+# Subset meaning "the account does not exist": many distinct ones from one source = enumeration
+UNKNOWN_USER_CODES = ("0xc0000064", "0x6")
+
+# Privileged groups (T1098.007): well-known RIDs of the domain and builtin SIDs, plus groups
+# whose RID is not fixed (matched by name). https://learn.microsoft.com/windows-server/identity/ad-ds/manage/understand-security-identifiers
+PRIVILEGED_DOMAIN_RIDS = ("512", "518", "519", "526", "527")  # Domain/Schema/Enterprise Admins, (Enterprise) Key Admins
+PRIVILEGED_BUILTIN_SIDS = ("s-1-5-32-544", "s-1-5-32-548", "s-1-5-32-549", "s-1-5-32-550", "s-1-5-32-551")
+PRIVILEGED_GROUP_NAMES = ("dnsadmins", "domain admins", "enterprise admins", "schema admins", "administrators",
+                          "account operators", "server operators", "backup operators", "print operators")
+
+# 4738 OldUacValue/NewUacValue carry SAM USER_ACCOUNT codes (MS-SAMR 2.2.1.12), not the AD
+# userAccountControl bits. https://learn.microsoft.com/openspecs/windows_protocols/ms-samr/b10cfda1-f24f-441b-8f43-80cb93e786ec
+SAM_UAC_FLAGS = {
+    0x00010000: "DontReqPreauth",           # T1558.004 - makes the account AS-REP roastable
+    0x00000004: "PasswdNotReqd",            # T1098
+    0x00002000: "UnconstrainedDelegation",  # T1134 / T1558
+    0x00040000: "TrustedToAuthDelegation",  # T1134 - protocol transition (S4U2Self)
+    0x00008000: "DESOnly",                  # weak Kerberos keys
+}
 
 # 5136 attributes whose modification is a known persistence / privilege path
 SENSITIVE_LDAP_ATTRIBUTES = {
@@ -76,6 +95,11 @@ DEFAULT_CONFIG = {
     "explicit_creds_threshold": 3,  # distinct remote targets with 4648 ...
     "explicit_creds_window": 3600,  # ... within N seconds
     "reset_after_create_grace": 300,  # 4724 right after 4720 is the normal account creation flow
+    "user_enum_threshold": 10,      # distinct unknown accounts (0x6 / 0xc0000064) per source ...
+    "user_enum_window": 600,        # ... within N seconds
+    # RC4 TGTs (4768 0x17/0x18) for user accounts: overpass-the-hash (T1550.002). Off by default:
+    # domains that still allow RC4 produce many legitimate ones.
+    "rc4_tgt": False,
 }
 
 # Labels that lower the PageRank damping factor (more suspicious = rank higher)
@@ -83,6 +107,8 @@ HIGH_SEVERITY_LABELS = (
     "DCSync", "DCShadow", "Kerberoasting", "ASREPRoast", "PassTheHash",
     "PasswordSpray", "BruteForce", "ShadowCredentials", "RBCD",
     "ConstrainedDelegation", "AdminSDHolder", "SIDHistory", "SuspiciousService",
+    "PrivilegedGroupAdd", "LogCleared", "AuditPolicyChange", "DontReqPreauth",
+    "UnconstrainedDelegation", "TrustedToAuthDelegation",
 )
 
 
@@ -175,6 +201,7 @@ class DetectionEngine:
         self._spray = defaultdict(_TimeWindow)     # source -> (ts, user)
         self._brute = defaultdict(_TimeWindow)     # user -> (ts, ts)
         self._explicit = defaultdict(_TimeWindow)  # user -> (ts, target)
+        self._enum = defaultdict(_TimeWindow)      # source -> (ts, unknown user)
         self._created = {}                         # user -> creation timestamp (4720)
         # events that arrived older than the newest one already seen in their window
         # (several files out of order, --add with an older log); counted and reported by the caller
@@ -296,13 +323,72 @@ class DetectionEngine:
             self._flag_user(user, "Kerberoasting", when)
             self._flag_host(self._source(f), "Kerberoasting", when)
 
-    def _r4768_asrep(self, etime, f):
-        # T1558.004 - AS-REP Roasting (TGT issued without pre-authentication)
-        if _lower(f.get("PreAuthType")) != "0" or (_lower(f.get("Status")) or "0x0") != "0x0":
+    def _r4768(self, etime, f):
+        status = _lower(f.get("Status")) or "0x0"
+        if status != "0x0":
+            # Failed TGT request: 0x6 = unknown principal (enumeration), 0x18 = bad password when
+            # 4771 is not audited. T1110 / T1087.002
+            self._failed_logon(etime, f, (status,))
             return
         when = etime.strftime("%Y-%m-%d %H:%M:%S")
-        self._flag_user(self.normalize_user(f.get("TargetUserName") or ""), "ASREPRoast", when)
-        self._flag_host(self._source(f), "ASREPRoast", when)
+        user = self.normalize_user(f.get("TargetUserName") or "")
+        # T1558.004 - AS-REP Roasting (TGT issued without pre-authentication)
+        if _lower(f.get("PreAuthType")) == "0":
+            self._flag_user(user, "ASREPRoast", when)
+            self._flag_host(self._source(f), "ASREPRoast", when)
+        # T1550.002 - overpass-the-hash requests an RC4 TGT with the NT hash
+        if self.config.get("rc4_tgt") and _lower(f.get("TicketEncryptionType")) in WEAK_KERBEROS_ETYPES:
+            self._flag_user(user, "RC4TGT", when)
+            self._flag_host(self._source(f), "RC4TGT", when)
+
+    def _r4776(self, etime, f):
+        # T1110.001 / T1110.003 - NTLM password guessing / spraying validated by the DC.
+        # Field "Status" (Error Code), source in "Workstation":
+        # https://learn.microsoft.com/previous-versions/windows/it-pro/windows-10/security/threat-protection/auditing/event-4776
+        status = _lower(f.get("Status")) or "0x0"
+        if status != "0x0":
+            self._failed_logon(etime, f, (status,))
+
+    def _r_group_add(self, etime, f):
+        # T1098.007 - account added to a privileged group (4728 global, 4732 local, 4756 universal)
+        sid = _lower(f.get("TargetSid"))
+        name = _lower(f.get("TargetUserName"))
+        privileged = (sid in PRIVILEGED_BUILTIN_SIDS
+                      or (sid.startswith("s-1-5-21-") and sid.rsplit("-", 1)[-1] in PRIVILEGED_DOMAIN_RIDS)
+                      or name in PRIVILEGED_GROUP_NAMES)
+        if not privileged:
+            return
+        when = etime.strftime("%Y-%m-%d %H:%M:%S")
+        self._flag_user(self.normalize_user(f.get("SubjectUserName") or ""), "PrivilegedGroupAdd", when)
+        match = re.search(r"\ACN=((?:\\.|[^,])+)", f.get("MemberName") or "", re.IGNORECASE)
+        if match:
+            self._flag_user(self.normalize_user(re.sub(r"\\(.)", r"\1", match.group(1))), "PrivilegedGroupAdd", when)
+
+    def _r1102(self, etime, f):
+        # T1070.001 - Security log cleared (fields from UserData/LogFileCleared, passed by the caller)
+        self._flag_user(self.normalize_user(f.get("SubjectUserName") or ""), "LogCleared",
+                        etime.strftime("%Y-%m-%d %H:%M:%S"))
+
+    def _r4719(self, etime, f):
+        # T1562.002 - audit policy changed by an account (GPO refreshes run as the DC machine
+        # account, which normalize_user drops)
+        self._flag_user(self.normalize_user(f.get("SubjectUserName") or ""), "AuditPolicyChange",
+                        etime.strftime("%Y-%m-%d %H:%M:%S"))
+
+    def _r4738(self, etime, f):
+        # UAC flags newly set on an account (SAM codes in OldUacValue/NewUacValue)
+        old, new = _parse_int(f.get("OldUacValue")), _parse_int(f.get("NewUacValue"))
+        if old is None or new is None:
+            return
+        added = new & ~old
+        when = etime.strftime("%Y-%m-%d %H:%M:%S")
+        subject = self.normalize_user(f.get("SubjectUserName") or "")
+        target = self.normalize_user(f.get("TargetUserName") or "")
+        for bit, label in SAM_UAC_FLAGS.items():
+            if added & bit:
+                self._flag_user(target, label, when)
+                if subject != target:
+                    self._flag_user(subject, label, when)
 
     def _failed_logon(self, etime, f, codes):
         # T1110.003 Password Spraying / T1110.001 Password Guessing
@@ -318,7 +404,14 @@ class DetectionEngine:
             distinct = self._window_push(self._spray[source], ts, user, self.config["spray_window"])
             if distinct >= int(self.config["spray_threshold"]):
                 self._flag_host(source, "PasswordSpray", when)
-        attempts = self._window_push(self._brute[user], ts, ts, self.config["bruteforce_window"], distinct=False)
+            if any(c in UNKNOWN_USER_CODES for c in codes):
+                # T1087.002 / T1589.002 - account enumeration (e.g. Kerberos 0x6 = principal unknown)
+                unknown = self._window_push(self._enum[source], ts, user, self.config["user_enum_window"])
+                if unknown >= int(self.config["user_enum_threshold"]):
+                    self._flag_host(source, "UserEnum", when)
+        # Distinct seconds, not events: one attempt is logged twice when both the target (4625) and
+        # the DC (4776 / 4771) logs are imported, which halved the effective threshold.
+        attempts = self._window_push(self._brute[user], ts, int(ts), self.config["bruteforce_window"])
         if attempts >= int(self.config["bruteforce_threshold"]):
             self._flag_user(user, "BruteForce", when)
             self._flag_host(source, "BruteForce", when)
@@ -409,7 +502,14 @@ class DetectionEngine:
         4724: _r4724,
         4740: _r4740,
         4742: _r4742_dcshadow_spn,
-        4768: _r4768_asrep,
+        4768: _r4768,
+        4776: _r4776,
+        4728: _r_group_add,
+        4732: _r_group_add,
+        4756: _r_group_add,
+        1102: _r1102,
+        4719: _r4719,
+        4738: _r4738,
         4769: _r4769_kerberoast,
         4771: _r4771,
         5136: _r5136,

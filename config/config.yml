@@ -38,3 +38,6 @@ settings:
     explicit_creds_threshold: 3   # distinct remote targets with 4648...
     explicit_creds_window: 3600   # ...within N seconds
     reset_after_create_grace: 300 # 4724 this soon after 4720 is the normal creation flow
+    user_enum_threshold: 10       # distinct unknown accounts (4768 0x6 / 0xC0000064) per source...
+    user_enum_window: 600         # ...within N seconds
+    rc4_tgt: false                # flag RC4 TGTs (4768 0x17) for user accounts; noisy where RC4 is still allowed

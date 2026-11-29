@@ -74,8 +74,26 @@ On top of the scores, `detection.py` flags accounts and hosts (shown in the node
 | ServiceInstall / SuspiciousService | 4697 (suspicious image paths: `%COMSPEC%`, `cmd /c`, PowerShell, `ADMIN$`, ...) | T1543.003 / T1569.002 | Software deployment, management agents |
 | ShadowCredentials, RBCD, ConstrainedDelegation, SPNChange, GPOChange, LogonScript, SIDHistory, AdminSDHolder | 5136 (value added) | T1556 / T1098 / T1484.001 | Windows Hello for Business, planned AD changes |
 | Lockout / PasswordReset | 4740 / 4724 (except right after 4720) | T1110 / T1098 | Helpdesk, devices with cached passwords |
+| PasswordSpray / BruteForce (DC side) | 4776 `Status` 0xC000006A/0xC0000064 (NTLM) and 4768 0x18/0x6 (Kerberos) | T1110.003 / T1110.001 | Same as above; brute force counts distinct seconds, so an attempt logged on both the member and the DC counts once |
+| UserEnum | ≥N distinct unknown accounts per source (4768 0x6, 4625/4776 0xC0000064) | T1087.002 | Typos in scripts, decommissioned accounts still configured |
+| PrivilegedGroupAdd | 4728/4732/4756 to Domain/Enterprise/Schema/Key Admins, Administrators, Account/Server/Backup/Print Operators, DnsAdmins (actor and member) | T1098.007 | Planned admin changes |
+| LogCleared | 1102 (actor) | T1070.001 | Log maintenance by administrators |
+| AuditPolicyChange | 4719 by a user account (GPO refreshes by the DC machine account are ignored) | T1562.002 | Manual `auditpol` changes during audits |
+| DontReqPreauth, PasswdNotReqd, UnconstrainedDelegation, TrustedToAuthDelegation, DESOnly | 4738 flag newly set in `NewUacValue` (SAM codes, MS-SAMR 2.2.1.12), on target and actor | T1558.004 / T1098 / T1134 | Service accounts configured on purpose |
+| RC4TGT (off by default, `rc4_tgt`) | 4768 TGT with RC4 for a user account | T1550.002 | Domains that still allow RC4 |
 
-Thresholds and allowlists are in `config/config.yml` (`detection:`). 4662, 5136, 5137 and 5141 need *Audit Directory Service Access/Changes* on the domain controllers. Equivalent Sigma rules for the per-event detections are in `sigma-custom/` and are loaded with `--sigma` (in addition to SigmaHQ).
+Accounts flagged by a rule that never logged on (e.g. the target of a 4738) get a Username node with rank 0, so the flag is visible. Thresholds and allowlists are in `config/config.yml` (`detection:`). 4662, 5136, 5137 and 5141 need *Audit Directory Service Access/Changes* on the domain controllers. Equivalent Sigma rules for the per-event detections are in `sigma-custom/` and are loaded with `--sigma` (in addition to SigmaHQ).
+
+### Coverage and limits
+
+LogonTracer models **authentication** in the Security log. It is not a full timeline tool:
+
+- Only the `Security` channel is read. Sysmon, System (7045, 104), PowerShell (4104), TerminalServices (21/24/25, 1149), NTLM Operational (8004) and AD CS (4886/4887) are not parsed.
+- No session lifecycle: 4634/4647 and `TargetLogonId` are not correlated, so there are no session durations and no link from a logon to the processes it started (4688).
+- Golden/silver ticket heuristics (TGS without TGT, forged PAC) are not implemented: they need complete, correlated DC and member logs.
+- Sigma (`--sigma`): rules for `product: windows`, `service: security`, status `stable`/`test`, that name an EventID. Correlation and `count` rules are skipped, as are rules with constructs the evaluator does not support; the numbers are logged at load time.
+
+For full-channel Sigma timelines use a complementary tool (e.g. Hayabusa or Chainsaw) and keep LogonTracer for the authentication graph.
 
 With LogonTracer, it is also possible to display event logs in chronological order.
 

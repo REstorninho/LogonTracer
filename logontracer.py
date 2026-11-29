@@ -202,7 +202,7 @@ sys.modules.setdefault('logontracer', sys.modules[__name__])
 # Check Event Id
 EVENT_ID = [4624, 4625, 4662, 4768, 4769, 4776, 4672, 4720, 4726, 4728, 4729, 4732, 4733, 4756, 4757, 4719, 5137, 5141,
             # rule-based detections (detection.py)
-            4648, 4697, 4724, 4740, 4742, 4771, 5136]
+            4648, 4697, 4724, 4738, 4740, 4742, 4771, 5136]
 
 # Events drawn as (IP)-[Event]->(User) edges in the graph
 LOGON_EVENT_IDS = [4624, 4625, 4768, 4769, 4776]
@@ -3577,6 +3577,7 @@ def load_sigma(download_path):
     sigma_rules = []
     eventids = []
     skipped_dirs = 0
+    skipped = {"status": 0, "count": 0, "unsupported": 0, "no_eventid": 0}
 
     if os.path.exists(download_path):
         logger.info("[+] Load sigma rules from {0}.".format(download_path))
@@ -3621,11 +3622,13 @@ def load_sigma(download_path):
                     # Check status (Enum comparison - convert to string)
                     status_str = str(rule.status).lower() if rule.status else ""
                     if status_str not in allowed_status_str:
+                        skipped["status"] += 1
                         continue
                     
                     # Skip count-based detection conditions
                     condition_str = " ".join(rule.detection.condition) if rule.detection.condition else ""
                     if re.search(r"count", condition_str, re.IGNORECASE):
+                        skipped["count"] += 1
                         continue
                     
                     # Extract detection conditions using modern API
@@ -3633,12 +3636,20 @@ def load_sigma(download_path):
                         detection_dict = extract_detection_conditions(rule)
                         if not detection_dict:
                             continue
+                    except UnsupportedSigmaRule as e:
+                        skipped["unsupported"] += 1
+                        logger.debug("[+] Sigma rule {0} skipped: {1}".format(rules_file, e))
+                        continue
                     except Exception as e:
                         logger.debug(f"[+] Can't extract detection from {rules_file}: {e}")
                         continue
                     
                     # Extract Event IDs
                     eid_list = extract_event_ids(detection_dict)
+                    if not eid_list:
+                        # the scan only evaluates rules for the EventIDs they name
+                        skipped["no_eventid"] += 1
+                        continue
                     eventids.extend(eid_list)
                     
                     # Get rule metadata
@@ -3658,6 +3669,11 @@ def load_sigma(download_path):
     logger.info("[+] Loaded {0} sigma rules for security event log analysis.".format(len(sigma_rules)))
     if skipped_dirs:
         logger.info("[+] {0} file(s) in .github/tests/config folders ignored.".format(skipped_dirs))
+    if any(skipped.values()):
+        logger.info("[+] Sigma rules skipped: {0} by status (only {1}), {2} count/correlation, {3} with unsupported "
+                    "constructs, {4} without EventID.".format(skipped["status"], "/".join(allowed_status_str),
+                                                               skipped["count"], skipped["unsupported"],
+                                                               skipped["no_eventid"]))
     
     return sigma_rules, set(eventids)
 
@@ -3802,104 +3818,92 @@ def extract_detection_conditions(rule):
     return _parse_condition_node(sigma_condition.parsed)
 
 
+class UnsupportedSigmaRule(Exception):
+    """A Sigma construct the evaluator cannot honour: the rule is skipped (and counted) instead of
+    being compared against the repr() of a pySigma object, which silently never matched."""
+
+
+_SIGMA_COMPARE_SUFFIX = {"LT": "lt", "LTE": "lte", "GT": "gt", "GTE": "gte", "NEQ": "neq"}
+
+
+def _sigma_value(field, value):
+    """pySigma typed value -> (field with matcher suffixes, plain value or list of values)."""
+    from sigma import types as st
+
+    if isinstance(value, st.SigmaExpansion):
+        # windash / base64offset / wide... are already expanded by pySigma: OR of the variants
+        fields, values = set(), []
+        for v in value.values:
+            f, pv = _sigma_value(field, v)
+            fields.add(f)
+            values.extend(pv if isinstance(pv, list) else [pv])
+        if len(fields) != 1:
+            raise UnsupportedSigmaRule("mixed value types in expansion of {0}".format(field))
+        return fields.pop(), values
+    if isinstance(value, st.SigmaCasedString):
+        return field + "|cased", str(value)
+    if isinstance(value, st.SigmaString):
+        return field, str(value)
+    if isinstance(value, st.SigmaRegularExpression):
+        # Sigma regexes are case-sensitive unless the i flag is given
+        suffix = "|re"
+        for flag in sorted(getattr(value, "flags", None) or (), key=lambda f: f.name):
+            suffix += {"IGNORECASE": "|i", "MULTILINE": "|m", "DOTALL": "|s"}.get(flag.name, "")
+        return field + suffix, value.regexp.to_plain()
+    if isinstance(value, st.SigmaCIDRExpression):
+        return field + "|cidr", str(value.cidr)
+    if isinstance(value, st.SigmaCompareExpression):
+        return field + "|" + _SIGMA_COMPARE_SUFFIX[value.op.name], str(value.number.number)
+    if isinstance(value, st.SigmaNumber):
+        return field, str(value.number)
+    if isinstance(value, st.SigmaBool):
+        return field, "true" if value.boolean else "false"
+    if isinstance(value, st.SigmaNull):
+        return field + "|null", ""
+    if isinstance(value, st.SigmaExists):
+        return field + "|exists", "true" if value.exists else "false"
+    if isinstance(value, st.SigmaFieldReference):
+        if getattr(value, "starts_with", False) or getattr(value, "ends_with", False):
+            raise UnsupportedSigmaRule("fieldref with startswith/endswith")
+        return field + "|fieldref", value.field
+    raise UnsupportedSigmaRule("unsupported value type {0}".format(type(value).__name__))
+
+
 def _parse_condition_node(node):
     """
-    Recursively parse a pySigma condition tree node
-    Returns a dict structure compatible with evaluate_sigma_condition()
+    Recursively parse a pySigma condition tree node.
+    Returns a dict structure compatible with evaluate_sigma_condition(); raises
+    UnsupportedSigmaRule when part of the rule cannot be evaluated faithfully (a dropped
+    sub-condition would widen an AND or narrow an OR without any warning).
     """
     from sigma.conditions import (
         ConditionAND, ConditionOR, ConditionNOT,
-        ConditionFieldEqualsValueExpression,
-        ConditionItem
+        ConditionFieldEqualsValueExpression, ConditionValueExpression,
     )
-    
-    node_type = type(node).__name__
-    
-    # Handle AND nodes
-    if isinstance(node, ConditionAND):
-        if hasattr(node, 'args') and node.args:
-            args = [_parse_condition_node(arg) for arg in node.args]
-            # Filter out None values
-            args = [a for a in args if a is not None]
-            if len(args) == 0:
-                return None
-            elif len(args) == 1:
-                return args[0]
-            else:
-                return {"AND": args}
-        return None
-    
-    # Handle OR nodes
-    elif isinstance(node, ConditionOR):
-        if hasattr(node, 'args') and node.args:
-            args = [_parse_condition_node(arg) for arg in node.args]
-            # Filter out None values
-            args = [a for a in args if a is not None]
-            if len(args) == 0:
-                return None
-            elif len(args) == 1:
-                return args[0]
-            else:
-                return {"OR": args}
-        return None
-    
-    # Handle NOT nodes
-    elif isinstance(node, ConditionNOT):
-        if hasattr(node, 'args') and node.args:
-            # NOT should have exactly one argument
-            inner = _parse_condition_node(node.args[0])
-            if inner is not None:
-                return {"NOT": inner}
-        return None
-    
-    # Handle field=value expressions
-    elif isinstance(node, ConditionFieldEqualsValueExpression):
-        field = node.field
-        value = node.value
-        
-        # Detect modifier from value type and add to field name if not already present
-        # pySigma uses typed value objects (SigmaCIDRExpression, etc.) instead of field modifiers
-        modifier_suffix = ""
-        
-        # Check value type to determine modifier
-        value_class = type(value).__name__
-        if 'CIDR' in value_class:
-            modifier_suffix = "|cidr"
-        elif 'Regex' in value_class:
-            modifier_suffix = "|re"
-        
-        # Add modifier to field name if detected and not already present
-        if modifier_suffix and '|' not in field:
-            field = field + modifier_suffix
-        
-        # Convert SigmaNumber and other types to appropriate format
-        if hasattr(value, 'number'):  # SigmaNumber
-            value = str(value.number)
-        elif hasattr(value, 'cidr'):  # SigmaCIDRExpression
-            value = str(value.cidr)
-        elif isinstance(value, (list, tuple)):
-            converted_values = []
-            for v in value:
-                if hasattr(v, 'number'):
-                    converted_values.append(str(v.number))
-                elif hasattr(v, 'cidr'):
-                    converted_values.append(str(v.cidr))
-                else:
-                    converted_values.append(str(v))
-            value = converted_values
-        else:
-            value = str(value)
-        
+
+    if isinstance(node, (ConditionAND, ConditionOR)):
+        args = [_parse_condition_node(arg) for arg in (getattr(node, "args", None) or [])]
+        if not args:
+            raise UnsupportedSigmaRule("empty {0}".format(type(node).__name__))
+        if len(args) == 1:
+            return args[0]
+        return {"AND" if isinstance(node, ConditionAND) else "OR": args}
+
+    if isinstance(node, ConditionNOT):
+        if not getattr(node, "args", None):
+            raise UnsupportedSigmaRule("empty NOT")
+        return {"NOT": _parse_condition_node(node.args[0])}
+
+    if isinstance(node, ConditionFieldEqualsValueExpression):
+        field, value = _sigma_value(node.field, node.value)
         return {field: value}
-    
-    # Handle other ConditionItem types (future expansion)
-    elif isinstance(node, ConditionItem):
-        # For now, return None for unsupported condition types
-        return None
-    
-    # Unknown node type
-    else:
-        return None
+
+    if isinstance(node, ConditionValueExpression):
+        # keyword search: the value may appear in any EventData field
+        field, value = _sigma_value("", node.value)
+        return {field + "|keyword": value}
+
+    raise UnsupportedSigmaRule("unsupported condition node {0}".format(type(node).__name__))
 
 
 def parse_event_xml(xml_bytes):
@@ -4079,121 +4083,100 @@ def match_cidr(ip_address, cidr_range):
         return False
 
 
+def _sigma_number(text):
+    text = str(text).strip()
+    try:
+        return int(text, 0)
+    except ValueError:
+        return float(text)
+
+
 def match_field_with_modifier(field_name, field_value, event_value):
     """
-    Match a field value considering Sigma modifiers.
-    
-    Args:
-        field_name: Field name (may include modifiers like 'IpAddress|cidr')
-        field_value: Expected value(s) from Sigma rule
-        event_value: Actual value from event data
-    
-    Returns:
-        bool: True if match found
+    Match one event value against a Sigma value list (OR), honouring the matcher suffixes
+    produced by _sigma_value(): cidr, re (+ i/m/s flags), cased, lt/lte/gt/gte/neq and the
+    legacy contains/startswith/endswith/base64/all names. Plain values are case-insensitive
+    with * and ? wildcards, as in the Sigma specification.
     """
     if event_value is None:
         return False
-    
-    # Parse field name and modifiers
+
     parts = field_name.split('|')
-    base_field = parts[0]
-    modifiers = [m.lower() for m in parts[1:]] if len(parts) > 1 else []
-    
-    # Convert to list for uniform handling
+    modifiers = [m.lower() for m in parts[1:]]
     values = field_value if isinstance(field_value, list) else [field_value]
-    
+    event_str = str(event_value)
+
     for value in values:
-        matched = False
         value_str = str(value)
-        event_str = str(event_value)
-        
-        # Handle CIDR modifier
-        if 'cidr' in modifiers:
-            if match_cidr(event_str, value_str):
-                matched = True
-        
-        # Handle contains modifier
-        elif 'contains' in modifiers:
-            if value_str.lower() in event_str.lower():
-                matched = True
-        
-        # Handle startswith modifier
-        elif 'startswith' in modifiers:
-            if event_str.lower().startswith(value_str.lower()):
-                matched = True
-        
-        # Handle endswith modifier
-        elif 'endswith' in modifiers:
-            if event_str.lower().endswith(value_str.lower()):
-                matched = True
-        
-        # Handle re (regex) modifier
-        elif 're' in modifiers:
-            try:
-                if re.search(value_str, event_str, re.IGNORECASE):
-                    matched = True
-            except re.error:
-                pass
-        
-        # Handle base64 modifier (decode and compare)
-        elif 'base64' in modifiers:
-            try:
+        try:
+            if 'cidr' in modifiers:
+                matched = match_cidr(event_str, value_str)
+            elif 're' in modifiers:
+                flags = 0
+                flags |= re.IGNORECASE if 'i' in modifiers else 0
+                flags |= re.MULTILINE if 'm' in modifiers else 0
+                flags |= re.DOTALL if 's' in modifiers else 0
+                matched = re.search(value_str, event_str, flags) is not None
+            elif any(m in modifiers for m in ('lt', 'lte', 'gt', 'gte', 'neq')):
+                left, right = _sigma_number(event_str), _sigma_number(value_str)
+                matched = {'lt': left < right, 'lte': left <= right, 'gt': left > right,
+                           'gte': left >= right, 'neq': left != right}[
+                    next(m for m in modifiers if m in ('lt', 'lte', 'gt', 'gte', 'neq'))]
+            elif 'contains' in modifiers:
+                matched = value_str.lower() in event_str.lower()
+            elif 'startswith' in modifiers:
+                matched = event_str.lower().startswith(value_str.lower())
+            elif 'endswith' in modifiers:
+                matched = event_str.lower().endswith(value_str.lower())
+            elif 'base64' in modifiers:
                 import base64
                 decoded = base64.b64decode(event_str).decode('utf-8', errors='ignore')
-                if value_str.lower() in decoded.lower():
-                    matched = True
-            except Exception:
-                pass
-        
-        # Handle all modifier (all values must be present - for multi-value fields)
-        elif 'all' in modifiers:
-            # For 'all', we need all values to match (handled at higher level)
-            pattern = convert_to_regex_pattern(value_str)
-            if re.fullmatch(pattern, event_str, re.IGNORECASE):
-                matched = True
-        
-        # Default: exact match with wildcard support
-        else:
-            pattern = convert_to_regex_pattern(value_str)
-            if re.fullmatch(pattern, event_str, re.IGNORECASE):
-                matched = True
-        
-        # For OR logic within a field (any value matches)
+                matched = value_str.lower() in decoded.lower()
+            else:
+                flags = 0 if 'cased' in modifiers else re.IGNORECASE
+                matched = re.fullmatch(convert_to_regex_pattern(value_str), event_str, flags | re.DOTALL) is not None
+        except (re.error, ValueError, TypeError):
+            matched = False
         if matched:
             return True
-    
     return False
 
 
 def sigma_search(sigma_filter, event_data):
     """
-    Search for a single Sigma filter in event data.
-    Supports field modifiers like cidr, contains, startswith, endswith, re.
-    
-    Returns True if match found, False otherwise
+    Evaluate one field filter (implicit AND of its keys) against the EventData elements.
+    An empty <Data/> element (text None) is the empty string, so `Field: ''` matches it.
     """
     if not sigma_filter:
         return False
-    
+
+    fields = {}
+    for data in event_data:
+        name = data.get("Name")
+        if name is not None:
+            fields.setdefault(name, []).append(data.text if data.text is not None else "")
+
     for sigma_key, sigma_text in sigma_filter.items():
-        field_matched = False
-        
-        # Parse field name (may include modifiers)
         parts = sigma_key.split('|')
         base_field = parts[0]
-        
-        for data in event_data:
-            if data.get("Name") == base_field and data.text is not None:
-                # Use modifier-aware matching
-                if match_field_with_modifier(sigma_key, sigma_text, data.text):
-                    field_matched = True
-                    break
-        
-        # If any required field doesn't match, the filter fails (implicit AND)
-        if not field_matched:
+        modifiers = [m.lower() for m in parts[1:]]
+        present = fields.get(base_field)
+
+        if 'keyword' in modifiers:
+            key = '|'.join([""] + [m for m in parts[1:] if m.lower() != 'keyword'])
+            matched = any(match_field_with_modifier(key, sigma_text, v) for vs in fields.values() for v in vs)
+        elif 'null' in modifiers:
+            matched = present is None or all(v == "" for v in present)
+        elif 'exists' in modifiers:
+            matched = (present is not None) == (str(sigma_text).lower() == "true")
+        elif 'fieldref' in modifiers:
+            other = fields.get(str(sigma_text))
+            matched = bool(present and other) and any(v.lower() == o.lower() for v in present for o in other)
+        else:
+            matched = present is not None and any(match_field_with_modifier(sigma_key, sigma_text, v) for v in present)
+
+        if not matched:
             return False
-    
-    # All fields matched
     return True
 
 
@@ -4771,16 +4754,18 @@ def record_group_change(eventid, fields, etime, addgroups, removegroups, member_
         member_names[usid] = member
 
 
-def account_only_users(username_set, addusers, delusers, addgroups, removegroups, sids, member_names):
+def account_only_users(username_set, addusers, delusers, addgroups, removegroups, sids, member_names,
+                       flagged_users=()):
     """
-    Accounts that were created, deleted or changed group membership but have no logon event.
-    They had no Username node, so "deleted or added users" could not show them (account creation
-    and privileged group changes: T1136 / T1098). Returns the new users and fills sids for them.
+    Accounts that were created, deleted, changed group membership or were flagged by a rule
+    (e.g. 4738 DONT_REQUIRE_PREAUTH set on a service account, 1102 by an admin) but have no logon
+    event. They had no Username node, so neither "deleted or added users" nor the flag could be
+    seen (T1136 / T1098 / T1558.004). Returns the new users and fills sids for them.
     """
     known = set(username_set)
     sid_owner = {sid: user for user, sid in sids.items()}
     extra = []
-    for user in list(addusers) + list(delusers):
+    for user in list(addusers) + list(delusers) + sorted(flagged_users):
         if user != "-" and user not in known:
             known.add(user)
             extra.append(user)
@@ -5267,10 +5252,13 @@ def parse_evtx(evtx_list, case):
             # EventID 1102: The audit log was cleared
             ###
             if eventid == 1102:
-                if seen_ids is not None:
-                    seen_ids.add(record_id)
                 logtime = node.xpath("/Event/System/TimeCreated")[0].get("SystemTime")
                 etime = convert_logtime(logtime, tzone)
+                # same -f/-t window as the other events (a clear outside it was still recorded)
+                if (args.fromdate and fdatetime > etime) or (args.todate and tdatetime < etime):
+                    continue
+                if seen_ids is not None:
+                    seen_ids.add(record_id)
 
                 namespace = "http://manifests.microsoft.com/win/2004/08/windows/eventlog"
                 user_data = node.xpath("/Event/UserData/ns:LogFileCleared/ns:SubjectUserName", namespaces={"ns": namespace})
@@ -5279,6 +5267,7 @@ def parse_evtx(evtx_list, case):
                 # instead of raising IndexError and losing the whole import.
                 user_text = user_data[0].text if user_data else None
                 domain_text = domain_data[0].text if domain_data else None
+                engine.process(1102, etime, {"SubjectUserName": user_text, "SubjectDomainName": domain_text})
 
                 deletelog.append(etime.strftime("%Y-%m-%d %H:%M:%S"))
                 if user_text is not None:
@@ -5421,9 +5410,10 @@ def parse_evtx(evtx_list, case):
 
     # Accounts created/deleted or moved between groups without any logon still get a user node
     # (empty timeline, rank 0) so they appear in the graph and in "deleted or added users".
-    extra_users = account_only_users(username_set, addusers, delusers, addgroups, removegroups, sids, member_names)
+    extra_users = account_only_users(username_set, addusers, delusers, addgroups, removegroups, sids, member_names,
+                                     flagged_users=engine.user_flags.keys())
     if extra_users:
-        logger.info("[+] {0} account(s) with account or group changes but no logon event added to the graph.".format(len(extra_users)))
+        logger.info("[+] {0} account(s) with account or group changes or detections but no logon event added to the graph.".format(len(extra_users)))
         username_set = username_set + extra_users
 
     # Calculate ChangeFinder
@@ -5443,7 +5433,7 @@ def parse_evtx(evtx_list, case):
     # Report rule-based detections (also those whose entity is not a graph node)
     for _user in sorted(engine.user_flags):
         logger.info("[+] Detection user {0}: {1}{2}".format(
-            _user, engine.user_status(_user), "" if _user in ranks else "(not in graph)"))
+            _user, engine.user_status(_user), "" if _user in ranks or _user in username_set else "(not in graph)"))
     for _host in sorted(engine.host_flags):
         _node = host_mapping.get(_host, _host)
         logger.info("[+] Detection host {0}: {1}{2}".format(
@@ -5766,6 +5756,7 @@ def parse_es(case):
             deletelog.append(etime.strftime("%Y-%m-%d %H:%M:%S"))
 
             user_data = getattr(event, "user_data", None)
+            engine.process(1102, etime, {"SubjectUserName": getattr(user_data, "SubjectUserName", None)})
             if user_data is not None and hasattr(user_data, "SubjectUserName"):
                 username = user_data.SubjectUserName.split("@")[0]
                 if username[-1:] not in "$":
@@ -5823,9 +5814,10 @@ def parse_es(case):
 
     # Accounts created/deleted or moved between groups without any logon still get a user node
     # (empty timeline, rank 0) so they appear in the graph and in "deleted or added users".
-    extra_users = account_only_users(username_set, addusers, delusers, addgroups, removegroups, sids, member_names)
+    extra_users = account_only_users(username_set, addusers, delusers, addgroups, removegroups, sids, member_names,
+                                     flagged_users=engine.user_flags.keys())
     if extra_users:
-        logger.info("[+] {0} account(s) with account or group changes but no logon event added to the graph.".format(len(extra_users)))
+        logger.info("[+] {0} account(s) with account or group changes or detections but no logon event added to the graph.".format(len(extra_users)))
         username_set = username_set + extra_users
 
     # Calculate ChangeFinder
@@ -5845,7 +5837,7 @@ def parse_es(case):
     # Report rule-based detections (also those whose entity is not a graph node)
     for _user in sorted(engine.user_flags):
         logger.info("[+] Detection user {0}: {1}{2}".format(
-            _user, engine.user_status(_user), "" if _user in ranks else "(not in graph)"))
+            _user, engine.user_status(_user), "" if _user in ranks or _user in username_set else "(not in graph)"))
     for _host in sorted(engine.host_flags):
         _node = host_mapping.get(_host, _host)
         logger.info("[+] Detection host {0}: {1}{2}".format(
